@@ -89,3 +89,76 @@ describe.each([
     expect(logged).toContain('terminating connection due to administrator command');
   });
 });
+
+/**
+ * P0-9 (2026-12-07): an editor session runs a transaction across requests, so
+ * it needs a connection of its own. `pooled: false` was ignored — the caller
+ * got a pool client back, and its release() handed the client, transaction
+ * and locks included, to the next caller (Utilities, schema load).
+ */
+describe.each([
+  ['postgres', postgresAdapter],
+  ['redshift', redshiftAdapter],
+])('%s adapter dedicated connections and release', (name, adapter) => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  type Acquire = { acquire: (cs: string, o: unknown, p: boolean) => Promise<any>; release: (c: unknown) => Promise<void> };
+  const a = adapter as never as Acquire & { transactionState?: (c: unknown) => string };
+
+  function stubWithClient(pool: FakePool) {
+    const clients: any[] = [];
+    const ClientCtor = class extends EventEmitter {
+      connect = vi.fn(async () => undefined);
+      end = vi.fn(async () => undefined);
+      release = vi.fn();
+      constructor() {
+        super();
+        clients.push(this);
+      }
+    };
+    const PoolCtor = class {
+      constructor() {
+        return pool as unknown as object;
+      }
+    };
+    vi.spyOn(adapter as never as { load: () => unknown }, 'load').mockReturnValue({ Pool: PoolCtor, Client: ClientCtor });
+    return clients;
+  }
+
+  it('opens a client of its own for pooled: false and ends it on release', async () => {
+    const pool = new FakePool();
+    const clients = stubWithClient(pool);
+    const cs = `postgresql://u:p@localhost:5432/db_${name}_dedicated_${Date.now()}`;
+
+    const conn = await a.acquire(cs, {}, false);
+    expect(pool.connect).not.toHaveBeenCalled();
+    expect(clients).toHaveLength(1);
+    expect(conn).toBe(clients[0]);
+    expect(conn.listenerCount('error')).toBeGreaterThan(0);
+
+    await a.release(conn);
+    expect(clients[0].end).toHaveBeenCalledTimes(1);
+    expect(clients[0].release).not.toHaveBeenCalled();
+  });
+
+  it('destroys a pooled client released inside a transaction instead of reusing it', async () => {
+    const inTx = { release: vi.fn(), getTransactionStatus: () => 'T' };
+    const aborted = { release: vi.fn(), getTransactionStatus: () => 'E' };
+    const idle = { release: vi.fn(), getTransactionStatus: () => 'I' };
+    await a.release(inTx);
+    await a.release(aborted);
+    await a.release(idle);
+    expect(inTx.release).toHaveBeenCalledWith(true);
+    expect(aborted.release).toHaveBeenCalledWith(true);
+    expect(idle.release).toHaveBeenCalledWith();
+  });
+
+  it('reports the transaction state pg tracks from the wire', () => {
+    expect(a.transactionState?.({ getTransactionStatus: () => 'I' })).toBe('idle');
+    expect(a.transactionState?.({ getTransactionStatus: () => 'T' })).toBe('open');
+    expect(a.transactionState?.({ getTransactionStatus: () => 'E' })).toBe('failed');
+    expect(a.transactionState?.({})).toBe('unknown');
+  });
+});

@@ -7,9 +7,13 @@ import {
 import { connectTimeoutSeconds } from '../../cores/timeouts.js';
 import { requireDriver } from '../../cores/driver-loader.js';
 
+/**
+ * `inTransaction` is set by beginTransaction and cleared by commit/rollback.
+ * Outside one, every statement commits on its own (see `query`).
+ */
 type OracleHandle =
-  | { _type: 'pool'; pool: any; conn: any }
-  | { _type: 'tx'; conn: any };
+  | { _type: 'pool'; pool: any; conn: any; inTransaction?: boolean }
+  | { _type: 'tx'; conn: any; inTransaction?: boolean };
 
 /**
  * Oracle adapter via oracledb. Requires Oracle Instant Client to be installed
@@ -42,6 +46,9 @@ class OracleAdapter implements DriverAdapter {
         user: options.username || '',
         password: options.password || '',
         connectString: connectionString,
+        // As the pool has: an unreachable listener must not hold an editor
+        // session or a migration for the OS TCP timeout.
+        connectTimeout: connectTimeoutSeconds(options, 15_000),
       });
       return { _type: 'tx', conn };
     }
@@ -84,20 +91,35 @@ class OracleAdapter implements DriverAdapter {
 
   async query<T = Record<string, unknown>>(handle: OracleHandle, sql: string, params: readonly unknown[]): Promise<T[]> {
     const conn: any = handle._type === 'pool' ? handle.conn : handle.conn;
-    const result = await conn.execute(sql, params as any[], { outFormat: this.load().OUT_FORMAT_OBJECT });
+    // node-oracledb defaults autoCommit to false, and release() closes the
+    // connection, which rolls back. Without this every write made outside an
+    // explicit transaction (editor, grid Save, Data Peek) reported success and
+    // was then lost. Inside beginTransaction … commit/rollback the caller
+    // decides, so the statement must not commit itself.
+    const result = await conn.execute(sql, params as any[], {
+      outFormat: this.load().OUT_FORMAT_OBJECT,
+      autoCommit: !handle.inTransaction,
+    });
     return (result.rows ?? []) as T[];
   }
 
-  async beginTransaction(_handle: OracleHandle): Promise<void> {
-    // Oracle auto-begins a transaction on DML; no explicit BEGIN needed.
+  async beginTransaction(handle: OracleHandle): Promise<void> {
+    // Oracle auto-begins a transaction on DML; no explicit BEGIN is sent. The
+    // flag only stops `query` from committing each statement on its own.
+    handle.inTransaction = true;
   }
 
   async commitTransaction(handle: OracleHandle): Promise<void> {
-    await handle.conn.commit();
+    try {
+      await handle.conn.commit();
+    } finally {
+      handle.inTransaction = false;
+    }
   }
 
   async rollbackTransaction(handle: OracleHandle): Promise<void> {
     try { await handle.conn.rollback(); } catch { /* ignore */ }
+    handle.inTransaction = false;
   }
 
   async setCurrentSchema(handle: OracleHandle, schema: string): Promise<void> {

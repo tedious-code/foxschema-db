@@ -165,7 +165,17 @@ export class SqliteProvider implements SchemaProvider {
 
     // Views — also batched
     const loadedViews = await mapPool(rawViews, PRAGMA_CONCURRENCY, async (vw) => {
-      const rawVwCols = await exec<SqliteColRaw>(`PRAGMA table_info(${qIdent(vw.name)})`);
+      // SQLite creates a view over a column that does not exist and only
+      // complains when it is read: PRAGMA table_info then throws "no such
+      // column". One such view must not make the whole database unloadable
+      // (snapshot, compare and browse all failed) — keep it, with no columns,
+      // so it can still be seen, compared and dropped.
+      let rawVwCols: SqliteColRaw[] = [];
+      try {
+        rawVwCols = await exec<SqliteColRaw>(`PRAGMA table_info(${qIdent(vw.name)})`);
+      } catch (error) {
+        console.warn(`[sqlite] view ${vw.name} cannot be read, loaded without columns: ${errorMessage(error)}`);
+      }
       const viewColumns: Record<string, DbColumn> = {};
       for (const col of rawVwCols) {
         viewColumns[col.name] = { name: col.name, type: col.type || 'TEXT', nullable: true, defaultValue: undefined };

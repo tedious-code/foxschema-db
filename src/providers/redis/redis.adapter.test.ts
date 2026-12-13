@@ -125,6 +125,14 @@ describe('redis adapter · every key type through the SQL subset', () => {
     expect(await q(`UPDATE users SET plan = 'pro' WHERE id = '1'`)).toEqual([{ rowCount: 1, key: 'users:1' }]);
   });
 
+  it('refuses an object or array value instead of storing "[object Object]"', async () => {
+    const { q, c } = setup();
+    await expect(q('INSERT INTO users (id, plan) VALUES (?, ?)', ['9', { tier: 'pro' }])).rejects.toThrow(/scalar/);
+    await expect(q('UPDATE users SET plan = ? WHERE id = ?', [['pro'], '1'])).rejects.toThrow(/scalar/);
+    expect(c.keys.has('users:9')).toBe(false);
+    expect(c.keys.get('users:1')).toMatchObject({ value: { plan: 'free' } });
+  });
+
   it('an UPDATE asks for the table’s type and the key’s once each', async () => {
     const { q, c } = setup();
     await q(`UPDATE users SET plan = 'pro' WHERE id = '2'`);

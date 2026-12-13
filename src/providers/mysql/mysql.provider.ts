@@ -60,7 +60,8 @@ interface MyKeyRaw {
   REFERENCED_TABLE_NAME: string | null;
   REFERENCED_COLUMN_NAME: string | null;
 }
-interface MyIndexRaw { TABLE_NAME: string; INDEX_NAME: string; NON_UNIQUE: number; COLUMN_NAME: string; SEQ_IN_INDEX: number; COLLATION: string | null; }
+// NON_UNIQUE: MySQL/MariaDB return a number; TiDB declares the column VARCHAR and returns "0"/"1".
+interface MyIndexRaw { TABLE_NAME: string; INDEX_NAME: string; NON_UNIQUE: number | string; COLUMN_NAME: string; SEQ_IN_INDEX: number; COLLATION: string | null; }
 interface MyViewRaw { TABLE_NAME: string; VIEW_DEFINITION: string; }
 interface MyTriggerRaw { TRIGGER_NAME: string; EVENT_OBJECT_TABLE: string; ACTION_TIMING: string; EVENT_MANIPULATION: string; ACTION_STATEMENT: string; }
 interface MyRoutineRaw { ROUTINE_NAME: string; ROUTINE_TYPE: string; DTD_IDENTIFIER: string | null; ROUTINE_DEFINITION: string | null; }
@@ -297,7 +298,9 @@ export class MysqlProvider implements SchemaProvider {
       }
 
       // 4. Indexes (STATISTICS): index_name 'PRIMARY' → 'P', NON_UNIQUE=0 → 'U', else 'D'.
-      // Unique indexes also surface as unique constraints.
+      // Unique indexes also surface as unique constraints. NON_UNIQUE is compared as a
+      // number: TiDB returns the string "0", and `=== 0` read every TiDB UNIQUE index as
+      // plain (migration emitted CREATE INDEX, Index Advisor offered to drop it).
       const idxCols = new Map<string, string[]>();
       const idxMeta = new Map<string, { table: string; nonUnique: number; name: string }>();
       for (const ix of rawIndexes) {
@@ -305,7 +308,7 @@ export class MysqlProvider implements SchemaProvider {
         const cols = idxCols.get(id) ?? [];
         cols.push(ix.COLUMN_NAME);
         idxCols.set(id, cols);
-        if (!idxMeta.has(id)) idxMeta.set(id, { table: ix.TABLE_NAME, nonUnique: ix.NON_UNIQUE, name: ix.INDEX_NAME });
+        if (!idxMeta.has(id)) idxMeta.set(id, { table: ix.TABLE_NAME, nonUnique: Number(ix.NON_UNIQUE), name: ix.INDEX_NAME });
         (indexColumns[ix.INDEX_NAME] ??= []).push({ name: ix.INDEX_NAME, colName: ix.COLUMN_NAME, colOrder: 'A', colSeq: ix.SEQ_IN_INDEX });
       }
       for (const [id, meta] of idxMeta) {

@@ -4,9 +4,46 @@ import { guardPoolErrors } from '../../cores/pool-error-guard.js';
 import { buildMssqlPoolConfig } from './sqlserver.config.js';
 import { requireDriver } from '../../cores/driver-loader.js';
 
+/**
+ * `dedicated` marks a handle that owns its pool (one connection). `established`
+ * is set once that connection has answered a statement; a connection opened
+ * after that sets `replaced` — the session the caller was holding, and any
+ * transaction on it, is gone. `session` is the tedious connection, kept to
+ * read its transaction state; `spid` its server session id.
+ */
+type DedicatedState = { dedicated?: boolean; established?: boolean; replaced?: boolean; session?: any; spid?: number };
 type MssqlHandle =
-  | { _type: 'pool'; pool: any }
-  | { _type: 'tx'; pool: any; tx: any };
+  | ({ _type: 'pool'; pool: any } & DedicatedState)
+  | ({ _type: 'tx'; pool: any; tx: any } & DedicatedState);
+
+/** What a statement on a replaced dedicated connection fails with. */
+export const MSSQL_SESSION_REPLACED =
+  'The connection was lost: SQL Server closed the session and the driver reconnected, ' +
+  'so the transaction and settings on it are gone.';
+
+/**
+ * Close a shared-pool connection that comes back inside a transaction.
+ *
+ * mssql's ConnectionPool hands each Request whichever connection is free and
+ * takes it back without resetting it, so a batch like `BEGIN TRAN; UPDATE …`
+ * with no COMMIT returned its connection with the transaction — and its locks
+ * — open for the next borrower to commit or block on. tedious sets
+ * `inTransaction` from the server's ENVCHANGE tokens (TDS 7.2+, mssql's
+ * default 7.4). Closing ends the session, so SQL Server rolls the transaction
+ * back; the pool's validate-on-acquire drops the closed connection and opens
+ * a fresh one. Only the shared pool: a dedicated one-connection pool belongs
+ * to a session that keeps its transaction across requests on purpose.
+ */
+function closeConnectionsReleasedInTransaction(pool: any): void {
+  if (!pool || typeof pool.release !== 'function') return;
+  const release = pool.release.bind(pool);
+  pool.release = (connection: any) => {
+    if (connection?.inTransaction === true && !connection.closed) {
+      try { connection.close(); } catch { /* the pool drops it either way */ }
+    }
+    return release(connection);
+  };
+}
 
 /**
  * SQL Server adapter via mssql. mssql's Request objects are created per-query
@@ -38,26 +75,127 @@ export class MssqlAdapter implements DriverAdapter {
     return buildMssqlPoolConfig(options, { encryptDefault: this.encryptDefault });
   }
 
-  async acquire(connectionString: string, options: ConnectionOptions, _pooled: boolean): Promise<MssqlHandle> {
+  async acquire(connectionString: string, options: ConnectionOptions, pooled: boolean): Promise<MssqlHandle> {
     const mssql = this.load();
+    // mssql has no connection object to hold: a Request runs on whichever
+    // pooled connection is free. A dedicated caller (migration, an editor
+    // session) needs every statement on ONE session — BEGIN TRAN, the UPDATE
+    // and the ROLLBACK — so it gets a pool of exactly one connection, closed
+    // on release. A connection opened after the session is established means
+    // the driver quietly replaced a dropped one: the transaction did not
+    // survive that.
+    //
+    // Not every connect is a replacement: mssql's connect() opens a test
+    // connection and destroys it before the pool exists (12.x), and the
+    // session's own connection is only opened by the first request. So the
+    // session is established by running one statement — after it, the next
+    // connect is a replacement.
+    if (!pooled) {
+      const handle: MssqlHandle = { _type: 'pool', pool: null, dedicated: true };
+      const base = this.buildConfig(options);
+      const created = new mssql.ConnectionPool({
+        ...base,
+        pool: { max: 1, min: 1, idleTimeoutMillis: 2_147_483_647 },
+        beforeConnect: (tedious: any) => {
+          if (handle.established) handle.replaced = true;
+          handle.session = tedious;
+        },
+      });
+      guardPoolErrors(created, this.dialect);
+      await created.connect();
+      handle.pool = created;
+      try {
+        const probe = await new mssql.Request(created).batch('SELECT @@SPID AS spid');
+        const spid = Number(probe?.recordset?.[0]?.spid);
+        if (Number.isFinite(spid)) handle.spid = spid;
+      } catch (error) {
+        try { await created.close(); } catch { /* already gone */ }
+        throw error;
+      }
+      handle.established = true;
+      return handle;
+    }
     const pool = await this.pools.getOrCreate(connectionString, async () => {
       const created = new mssql.ConnectionPool(this.buildConfig(options));
       guardPoolErrors(created, this.dialect);
+      closeConnectionsReleasedInTransaction(created);
       await created.connect();
       return created;
     });
     return { _type: 'pool', pool };
   }
 
-  async release(_handle: any): Promise<void> {
-    // Pool connections are managed by the pool; tx is finalized by commit/rollback.
+  async release(handle: any): Promise<void> {
+    // An adapter transaction nobody committed or rolled back holds its
+    // connection (mssql's Transaction keeps it checked out) until it ends:
+    // roll it back, or the connection — and its locks — is never returned.
+    if (handle?._type === 'tx' && handle.tx) {
+      try { await handle.tx.rollback(); } catch { /* already finalized or aborted */ }
+      handle._type = 'pool';
+      handle.tx = undefined;
+    }
+    // Shared pool connections are managed by the pool (one left in a
+    // transaction is closed on its way back, closeConnectionsReleasedInTransaction).
+    // A dedicated handle owns its pool: closing it ends the session, and SQL
+    // Server rolls back whatever was left open.
+    if (handle?.dedicated && handle.pool) {
+      try { await handle.pool.close(); } catch { /* already gone */ }
+    }
+  }
+
+  /**
+   * A dedicated handle's transaction state, from tedious: it follows the
+   * server's begin/commit/rollback ENVCHANGE tokens, so it sees `BEGIN TRAN`
+   * sent as SQL, `SET IMPLICIT_TRANSACTIONS ON` followed by DML, and a
+   * rollback XACT_ABORT forced. `unknown` on the shared pool, where no
+   * connection belongs to the handle.
+   */
+  transactionState(handle: any): 'idle' | 'open' | 'failed' | 'unknown' {
+    const tedious = handle?.dedicated ? handle.session : undefined;
+    if (!tedious || typeof tedious.inTransaction !== 'boolean') return 'unknown';
+    return tedious.inTransaction ? 'open' : 'idle';
+  }
+
+  /**
+   * Refuse to run on a dedicated handle whose session is gone. Checked before
+   * the request: the pool would otherwise validate the dead connection away
+   * and open a fresh one, and this statement would run there — outside the
+   * transaction the caller believes it is in.
+   */
+  private assertSameSession(handle: MssqlHandle): void {
+    if (!handle.dedicated) return;
+    const tedious = handle.session;
+    if (handle.established && tedious && (tedious.closed === true || tedious.hasError === true)) handle.replaced = true;
+    if (handle.replaced) throw new Error(MSSQL_SESSION_REPLACED);
+  }
+
+  /**
+   * True when `sql` goes to a dedicated session as a batch (tedious
+   * `execSqlBatch`) rather than through sp_executesql (`execSql`, which
+   * Request.query() always uses, parameters or not).
+   *
+   * sp_executesql is a nested scope: `BEGIN TRAN` alone fails on return with
+   * "Transaction count after EXECUTE indicates a mismatching number of BEGIN
+   * and COMMIT statements", and a SET, a USE or a #temp table ends with the
+   * call. On a session the statement must act on the session, as it does in
+   * SSMS. Statements with parameters need sp_executesql, and the shared pool
+   * keeps it so one borrower's SET never reaches the next.
+   */
+  private runsAsBatch(handle: MssqlHandle, params: readonly unknown[]): boolean {
+    return handle.dedicated === true && params.length === 0;
   }
 
   async query<T = Record<string, unknown>>(handle: MssqlHandle, sql: string, params: readonly unknown[]): Promise<T[]> {
+    this.assertSameSession(handle);
     const mssql = this.load();
     const req = handle._type === 'tx'
       ? new mssql.Request(handle.tx)
       : new mssql.Request(handle.pool);
+
+    if (this.runsAsBatch(handle, params)) {
+      const result = await req.batch(sql);
+      return (result.recordset ?? []) as T[];
+    }
 
     // SQL Server uses named parameters @p0, @p1, …; providers write queries this way.
     params.forEach((value, i) => req.input(`p${i}`, value));
@@ -72,16 +210,19 @@ export class MssqlAdapter implements DriverAdapter {
    * one key of a row object.
    */
   async queryPositional(handle: MssqlHandle, sql: string, params: readonly unknown[]) {
+    this.assertSameSession(handle);
     const mssql = this.load();
     const req = handle._type === 'tx'
       ? new mssql.Request(handle.tx)
       : new mssql.Request(handle.pool);
     req.arrayRowMode = true;
-    params.forEach((value, i) => req.input(`p${i}`, value));
+    const batch = this.runsAsBatch(handle, params);
+    if (!batch) params.forEach((value, i) => req.input(`p${i}`, value));
 
-    const result = await req.query(sql);
-    // `columns` is [[{name}, …]] — one entry per recordset.
-    const meta = (result.columns?.[0] ?? []) as { name: string }[];
+    const result = batch ? await req.batch(sql) : await req.query(sql);
+    // `columns` is [[{name}, …]] — one entry per recordset. batch() does not
+    // return it; the recordset carries the same list.
+    const meta = (result.columns?.[0] ?? result.recordset?.columns ?? []) as { name: string }[];
     return {
       columns: meta.map((c) => c.name),
       rows: (result.recordset ?? []) as unknown as unknown[][],
@@ -89,6 +230,7 @@ export class MssqlAdapter implements DriverAdapter {
   }
 
   async beginTransaction(handle: MssqlHandle): Promise<void> {
+    this.assertSameSession(handle);
     const mssql = this.load();
     const tx = new mssql.Transaction((handle as any).pool);
     await tx.begin();

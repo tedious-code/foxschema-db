@@ -4,6 +4,7 @@ import { BoundedPoolCache, disposePoolEndOrClose } from '../../cores/pool-cache.
 import { guardClientErrors, guardPoolErrors } from '../../cores/pool-error-guard.js';
 import { connectTimeoutMs } from '../../cores/timeouts.js';
 import { requireDriver } from '../../cores/driver-loader.js';
+import { pgTransactionState } from '../postgres/postgres.adapter.js';
 
 class RedshiftAdapter implements DriverAdapter {
   readonly dialect = 'redshift';
@@ -18,7 +19,20 @@ class RedshiftAdapter implements DriverAdapter {
     return this.driver;
   }
 
-  async acquire(connectionString: string, options: ConnectionOptions, _pooled: boolean): Promise<any> {
+  async acquire(connectionString: string, options: ConnectionOptions, pooled: boolean): Promise<any> {
+    const ssl = options.ssl?.enabled ? { rejectUnauthorized: options.ssl.rejectUnauthorized ?? false } : false;
+    // Dedicated (migration, editor session): its own client, ended on release,
+    // so a transaction it holds never reaches the pool. See postgres.adapter.
+    if (!pooled) {
+      const pg = this.load();
+      const client = guardClientErrors(
+        new pg.Client({ connectionString, connectionTimeoutMillis: connectTimeoutMs(options, 10_000), ssl }),
+        'redshift'
+      );
+      await client.connect();
+      client.__dedicated = true;
+      return client;
+    }
     const pool = await this.pools.getOrCreate(connectionString, () => {
       const pg = this.load();
       const pool = new pg.Pool({
@@ -27,9 +41,7 @@ class RedshiftAdapter implements DriverAdapter {
         min: options.pool?.min ?? 1,
         idleTimeoutMillis: options.pool?.idleTimeoutMs ?? 30000,
         connectionTimeoutMillis: connectTimeoutMs(options, 10_000),
-        ssl: options.ssl?.enabled
-          ? { rejectUnauthorized: options.ssl.rejectUnauthorized ?? false }
-          : false,
+        ssl,
       });
       return guardPoolErrors(pool, 'redshift');
     });
@@ -39,7 +51,22 @@ class RedshiftAdapter implements DriverAdapter {
   }
 
   async release(connection: any): Promise<void> {
-    if (connection) connection.release();
+    if (!connection) return;
+    if (connection.__dedicated) {
+      await connection.end();
+      return;
+    }
+    // A client still in (or aborted inside) a transaction is closed, not reused.
+    const state = pgTransactionState(connection);
+    if (state === 'open' || state === 'failed') {
+      connection.release(true);
+      return;
+    }
+    connection.release();
+  }
+
+  transactionState(connection: any): 'idle' | 'open' | 'failed' | 'unknown' {
+    return pgTransactionState(connection);
   }
 
   async query<T = Record<string, unknown>>(connection: any, sql: string, params: readonly unknown[]): Promise<T[]> {

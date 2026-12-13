@@ -107,3 +107,39 @@ describe('duckDbAdapter backup folder', () => {
     ).rejects.toThrow(/configuration has been locked/i);
   });
 });
+
+/**
+ * P0-9 (2026-12-07): one cached connection per file served every caller, so
+ * an editor session's BEGIN put schema load and every other tab inside the
+ * user's transaction. A dedicated acquire gets its own connection.
+ */
+describe('duckDbAdapter dedicated connections', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'fox-duckdb-session-'));
+  const dbFile = join(dir, 'session.duckdb');
+
+  afterAll(async () => {
+    await duckDbAdapter.closeAll();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('keeps a transaction on the dedicated connection out of the shared one', async () => {
+    const shared = await duckDbAdapter.acquire(dbFile, {}, true);
+    await duckDbAdapter.query(shared, 'CREATE TABLE t (id INT)', []);
+    const session = await duckDbAdapter.acquire(dbFile, {}, false);
+    expect(session.conn).not.toBe(shared.conn);
+
+    await duckDbAdapter.query(session, 'BEGIN TRANSACTION', []);
+    await duckDbAdapter.query(session, 'INSERT INTO t VALUES (1)', []);
+    // Uncommitted: the shared connection must not see it, nor be inside it.
+    expect(await duckDbAdapter.query(shared, 'SELECT count(*) AS n FROM t', [])).toEqual([{ n: 0 }]);
+
+    await duckDbAdapter.release(session);
+    expect(await duckDbAdapter.query(shared, 'SELECT count(*) AS n FROM t', [])).toEqual([{ n: 0 }]);
+    // The external-access lock is instance-wide, so it holds on the new connection too.
+    const another = await duckDbAdapter.acquire(dbFile, {}, false);
+    await expect(duckDbAdapter.query(another, 'SET enable_external_access = true', [])).rejects.toThrow(
+      /configuration has been locked/i,
+    );
+    await duckDbAdapter.release(another);
+  });
+});
