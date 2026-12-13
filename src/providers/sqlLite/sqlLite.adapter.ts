@@ -21,24 +21,51 @@ class SqliteAdapter implements DriverAdapter {
     return this.driver;
   }
 
-  async acquire(connectionString: string, _options: ConnectionOptions, _pooled: boolean): Promise<any> {
-    assertSafeEmbeddedDatabasePath(connectionString);
+  /**
+   * Read-write: the SQL editor runs user DDL/DML against SQLite too, and a
+   * read-only handle fails those with "attempt to write a readonly
+   * database". fileMustExist keeps a typo'd path from silently creating an
+   * empty database instead of reporting that the file is missing.
+   */
+  private open(connectionString: string): any {
     const Database = this.load();
+    const db = new Database(connectionString, { fileMustExist: true });
+    db.pragma('trusted_schema = OFF');
+    return db;
+  }
+
+  async acquire(connectionString: string, _options: ConnectionOptions, pooled: boolean): Promise<any> {
+    assertSafeEmbeddedDatabasePath(connectionString);
+    // A dedicated caller (an editor session, a migration) holds a transaction
+    // across calls. On the cached handle, a `BEGIN` would put every other
+    // caller — schema load, other tabs, other features — inside it. It gets a
+    // handle of its own, closed on release; SQLite's file locks keep the two
+    // apart like any two connections.
+    if (!pooled) {
+      const db = this.open(connectionString);
+      db.__dedicated = true;
+      return db;
+    }
     let db = this.dbs.get(connectionString);
     if (!db) {
-      // Read-write: the SQL editor runs user DDL/DML against SQLite too, and a
-      // read-only handle fails those with "attempt to write a readonly
-      // database". fileMustExist keeps a typo'd path from silently creating an
-      // empty database instead of reporting that the file is missing.
-      db = new Database(connectionString, { fileMustExist: true });
-      db.pragma('trusted_schema = OFF');
+      db = this.open(connectionString);
       this.dbs.set(connectionString, db);
     }
     return db;
   }
 
-  async release(_db: any): Promise<void> {
-    // Cached; closed in closeAll().
+  async release(db: any): Promise<void> {
+    // The cached handle is closed in closeAll(); a dedicated one now. Closing
+    // rolls back a transaction still open on it.
+    if (db?.__dedicated && db.open) {
+      try { db.close(); } catch { /* ignore */ }
+    }
+  }
+
+  /** better-sqlite3 asks the engine directly (sqlite3_get_autocommit). */
+  transactionState(db: any): 'idle' | 'open' | 'unknown' {
+    if (typeof db?.inTransaction !== 'boolean') return 'unknown';
+    return db.inTransaction ? 'open' : 'idle';
   }
 
   async query<T = Record<string, unknown>>(db: any, sql: string, params: readonly unknown[]): Promise<T[]> {

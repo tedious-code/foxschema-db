@@ -25,6 +25,68 @@ import { requireDriver } from '../../cores/driver-loader.js';
 /** The text of an ObjectId, as a SELECT shows `_id`. */
 const OBJECT_ID_HEX = /^[0-9a-f]{24}$/i;
 
+/**
+ * Defence in depth behind `parseSqlSubset` / `subsetValue`, which refuse these
+ * already. A field whose dotted segment starts with `$` is an operator to
+ * MongoDB (`$comment`, `$expr` matched every document; `$where` ran
+ * JavaScript). A non-scalar value in a filter is an operator document
+ * (`{"$ne": null}` matched every document). A stored INSERT / SET value may be
+ * a nested document or array — data migrate copies them — but never one with
+ * a `$` key at any depth.
+ */
+function refuseOperatorField(column: string): void {
+  if (column.split('.').some((segment) => segment.startsWith('$'))) {
+    throw new Error(
+      `MongoDB: field names may not start with \`$\` (\`${column}\`): MongoDB reads them as query operators.`
+    );
+  }
+}
+
+function isScalar(value: unknown): boolean {
+  return (
+    value === null ||
+    value === undefined ||
+    ['string', 'number', 'boolean', 'bigint'].includes(typeof value) ||
+    value instanceof Date ||
+    ArrayBuffer.isView(value)
+  );
+}
+
+/** A filter value: scalars only. */
+function refuseNonScalar(column: string, value: unknown): unknown {
+  if (!isScalar(value)) {
+    throw new Error(
+      `MongoDB: the WHERE value for "${column}" is ${Array.isArray(value) ? 'an array' : 'an object'}; ` +
+        'only scalar values (text, number, boolean, date or NULL) are matched, so none is read as a query operator.'
+    );
+  }
+  return value;
+}
+
+/** A stored value: scalars, arrays and plain documents with no `$` key at any depth. */
+function refuseOperatorDocument(column: string, value: unknown, depth = 0): unknown {
+  if (isScalar(value)) return value;
+  if (depth >= 100) throw new Error(`MongoDB: the value for "${column}" nests deeper than 100 levels.`);
+  if (Array.isArray(value)) {
+    for (const item of value) refuseOperatorDocument(column, item, depth + 1);
+    return value;
+  }
+  const proto = typeof value === 'object' ? Object.getPrototypeOf(value) : undefined;
+  if (proto !== Object.prototype && proto !== null) {
+    throw new Error(`MongoDB: the value for "${column}" is not a plain document, array or scalar.`);
+  }
+  for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+    if (key.startsWith('$')) {
+      throw new Error(
+        `MongoDB: the value for "${column}" holds the key \`${key}\`; ` +
+          'a stored document may not carry a key starting with `$` (a query operator).'
+      );
+    }
+    refuseOperatorDocument(column, item, depth + 1);
+  }
+  return value;
+}
+
 class MongoDbAdapter implements DriverAdapter {
   readonly dialect = 'mongodb';
   readonly packageName = 'mongodb';
@@ -77,6 +139,21 @@ class MongoDbAdapter implements DriverAdapter {
       throw new Error(`MongoDB: ${parsed.error}`);
     }
     const intent = parsed.intent;
+    const columns =
+      intent.kind === 'select'
+        ? [...(intent.columns === '*' ? [] : intent.columns), ...intent.where.map((w) => w.column)]
+        : intent.kind === 'insert'
+          ? intent.assignments.map((a) => a.column)
+          : intent.kind === 'update'
+            ? [...intent.set.map((s) => s.column), ...intent.where.map((w) => w.column)]
+            : intent.where.map((w) => w.column);
+    columns.forEach(refuseOperatorField);
+    type Pair = { column: string; value: Parameters<typeof subsetValue>[0] };
+    /** A value a filter matches on: scalar only. */
+    const matchOf = (p: Pair) => refuseNonScalar(p.column, subsetValue(p.value, params));
+    /** A value INSERT / SET stores: may be a document, never one with a `$` key. */
+    const storedOf = (p: Pair) =>
+      refuseOperatorDocument(p.column, subsetValue(p.value, params, { document: true }));
     const db = connection.client.db(connection.database);
     const collection = db.collection(intent.table);
     const filter = (
@@ -86,7 +163,7 @@ class MongoDbAdapter implements DriverAdapter {
     ): Record<string, unknown> => {
       const out: Record<string, unknown> = {};
       for (const p of pairs) {
-        const v = subsetValue(p.value, params);
+        const v = matchOf(p);
         if (refuseNull && (v === null || v === undefined)) {
           throw new Error(
             `MongoDB: refusing a ${intent.kind} whose WHERE binds NULL for "${p.column}" ` +
@@ -124,13 +201,13 @@ class MongoDbAdapter implements DriverAdapter {
       }
       case 'insert': {
         const doc: Record<string, unknown> = {};
-        for (const a of intent.assignments) doc[a.column] = subsetValue(a.value, params);
+        for (const a of intent.assignments) doc[a.column] = storedOf(a);
         const res = await collection.insertOne(doc);
         return [{ insertedId: String(res.insertedId), rowCount: 1 }] as T[];
       }
       case 'update': {
         const set: Record<string, unknown> = {};
-        for (const s of intent.set) set[s.column] = subsetValue(s.value, params);
+        for (const s of intent.set) set[s.column] = storedOf(s);
         const res = await collection.updateMany(filter(intent.where, true), { $set: set });
         return [{ rowCount: res.modifiedCount, matched: res.matchedCount }] as T[];
       }

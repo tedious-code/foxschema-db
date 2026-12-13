@@ -1,5 +1,5 @@
 
-import { type ConnectionOptions, type PositionalRows, errorMessage } from '@foxschema/sql';
+import { type ConnectionOptions, type DriverAdapter, type PositionalRows, errorMessage } from '@foxschema/sql';
 import { getProviderSettings } from '@foxschema/sql';
 import { getAdapter, ADAPTERS } from '../providers/adapter-registry.js';
 import { addonPackageFor } from '../plugins/addon-packages.js';
@@ -28,6 +28,18 @@ function describeConnectionError(error: unknown): Error {
     return new Error(message);
   }
   return error instanceof Error ? error : new Error(String(error));
+}
+
+/**
+ * Where a connection stands with respect to a transaction, as its driver
+ * knows it: `failed` is PostgreSQL's aborted transaction, which accepts
+ * nothing but ROLLBACK. `unknown` when the driver cannot say.
+ */
+export type TransactionState = 'idle' | 'open' | 'failed' | 'unknown';
+
+/** An adapter that can read {@link TransactionState} off a connection without a round trip. */
+interface TransactionStateAdapter extends DriverAdapter {
+  transactionState?(connection: unknown): TransactionState;
 }
 
 export class ConnectionFactory {
@@ -144,6 +156,24 @@ export class ConnectionFactory {
       return;
     }
     this.logger.debug(fields, 'database query completed');
+  }
+
+  /**
+   * The connection's transaction state as the driver tracks it, or `unknown`.
+   *
+   * PostgreSQL-protocol clients and SQLite know it from the wire or the
+   * engine; MySQL-family connections from the last OK packet's server status;
+   * SQL Server dedicated handles and Db2 from the driver's transaction flag.
+   * The others do not, and the caller falls back to what it ran.
+   */
+  static transactionState(provider: string, connection: unknown): TransactionState {
+    try {
+      const adapter = getAdapter(provider) as TransactionStateAdapter;
+      if (typeof adapter.transactionState !== 'function') return 'unknown';
+      return adapter.transactionState(connection);
+    } catch {
+      return 'unknown';
+    }
   }
 
   /** Query on an existing connection (used when loading a whole schema). */

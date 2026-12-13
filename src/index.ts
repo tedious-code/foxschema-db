@@ -19,8 +19,11 @@ export { MigrationModule } from './modules/migration.module.js';
 export {
   dialectSupportsTransactionalRollback,
   dialectSupportsTransactionalDdlRollback,
+  implicitCommitReason,
+  implicitCommitEndsTransaction,
+  statementCommitsImplicitly,
 } from './modules/dialect-transaction-support.js';
-export { ConnectionFactory } from './cores/connection-factory.js';
+export { ConnectionFactory, type TransactionState } from './cores/connection-factory.js';
 // The library front door: one handle that queries and closes itself. See
 // cores/open-database.ts for why this sits alongside the factory rather than
 // replacing it.

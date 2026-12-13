@@ -9,6 +9,8 @@ import {
   dialectSupportsTransactionalDdlRollback,
   DDL_AUTOCOMMITS_TABLE,
   dialectSupportsTransactionalRollback,
+  implicitCommitReason,
+  statementCommitsImplicitly,
 } from './dialect-transaction-support.js';
 
 describe('dialectSupportsTransactionalRollback', () => {
@@ -109,5 +111,66 @@ describe('the table itself', () => {
   it('answers both questions for an engine it has never heard of', () => {
     expect(dialectSupportsTransactionalRollback('some-new-engine')).toBe(true);
     expect(dialectSupportsTransactionalDdlRollback('some-new-engine')).toBe(true);
+  });
+});
+
+describe('statementCommitsImplicitly', () => {
+  it.each(['mysql', 'mariadb', 'tidb', 'oracle', 'cockroachdb'])('counts DDL and GRANT on %s', (dialect) => {
+    expect(statementCommitsImplicitly(dialect, 'CREATE TABLE t (id int)')).toBe(true);
+    expect(statementCommitsImplicitly(dialect, 'ALTER TABLE t ADD c int')).toBe(true);
+    expect(statementCommitsImplicitly(dialect, 'DROP TABLE t')).toBe(true);
+    expect(statementCommitsImplicitly(dialect, 'TRUNCATE TABLE t')).toBe(true);
+    expect(statementCommitsImplicitly(dialect, 'GRANT SELECT ON t TO u')).toBe(true);
+    // Fail closed: a procedure may run DDL.
+    expect(statementCommitsImplicitly(dialect, 'CALL do_things()')).toBe(true);
+  });
+
+  it.each(['mysql', 'oracle', 'cockroachdb'])('leaves DML, reads and transaction-local statements alone on %s', (dialect) => {
+    for (const sql of [
+      'SELECT 1',
+      'INSERT INTO t VALUES (1)',
+      'UPDATE t SET a = 1',
+      'DELETE FROM t',
+      'SAVEPOINT s1',
+      'ROLLBACK TO SAVEPOINT s1',
+      'SET @x = 1',
+      '-- just a note',
+    ]) {
+      expect(statementCommitsImplicitly(dialect, sql), sql).toBe(false);
+    }
+  });
+
+  it('counts MySQL SET autocommit = 1, which commits', () => {
+    expect(statementCommitsImplicitly('mysql', 'SET autocommit = 1')).toBe(true);
+  });
+
+  it('finds the DDL in a multi-statement string', () => {
+    expect(statementCommitsImplicitly('mysql', 'UPDATE t SET a = 1; DROP TABLE t2')).toBe(true);
+  });
+
+  it.each(['postgres', 'sqlserver', 'sqlite', 'db2', 'duckdb'])('leaves DDL alone where %s rolls it back', (dialect) => {
+    expect(statementCommitsImplicitly(dialect, 'CREATE TABLE t (id int)')).toBe(false);
+    expect(statementCommitsImplicitly(dialect, 'ALTER TABLE t ADD c int')).toBe(false);
+  });
+
+  it('counts Db2 ADMIN_CMD, which commits the unit of work (REORG TABLE)', () => {
+    expect(statementCommitsImplicitly('db2', "CALL SYSPROC.ADMIN_CMD('REORG TABLE \"S\".\"T\"')")).toBe(true);
+    expect(statementCommitsImplicitly('db2', "call admin_cmd('RUNSTATS ON TABLE S.T')")).toBe(true);
+    expect(statementCommitsImplicitly('db2', 'CALL S.MY_PROC()')).toBe(false);
+  });
+
+  it('counts COMMIT and BEGIN, not ROLLBACK', () => {
+    expect(statementCommitsImplicitly('postgres', 'COMMIT')).toBe(true);
+    expect(statementCommitsImplicitly('mysql', 'START TRANSACTION')).toBe(true);
+    expect(statementCommitsImplicitly('postgres', 'ROLLBACK')).toBe(false);
+  });
+
+  it('counts everything where there is no transaction', () => {
+    expect(statementCommitsImplicitly('clickhouse', 'INSERT INTO t VALUES (1)')).toBe(true);
+  });
+
+  it('names the engine in the reason', () => {
+    expect(implicitCommitReason('mysql', 'CREATE TABLE t (id int)')).toBe('MySQL commits DDL immediately.');
+    expect(implicitCommitReason('cockroachdb', 'CREATE TABLE t (id int)')).toMatch(/autocommit_before_ddl/);
   });
 });

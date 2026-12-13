@@ -20,6 +20,8 @@ function sqlLiteral(text: string): string {
 interface DuckHandle {
   instance: any;
   conn: any;
+  /** A connection of its own on the shared instance, closed on release. */
+  dedicated?: boolean;
 }
 
 /**
@@ -44,7 +46,18 @@ class DuckDbAdapter implements DriverAdapter {
     return this.api;
   }
 
-  async acquire(connectionString: string, _options: ConnectionOptions, _pooled: boolean): Promise<DuckHandle> {
+  async acquire(connectionString: string, options: ConnectionOptions, pooled: boolean): Promise<DuckHandle> {
+    const shared = await this.sharedHandle(connectionString, options);
+    if (pooled) return shared;
+    // A dedicated caller (an editor session, a migration) holds a transaction
+    // across calls; on the shared connection a BEGIN would take every other
+    // caller into it. A second connection on the same instance has its own
+    // transaction, and the instance-wide settings (the external-access lock
+    // below) apply to it as they do to the first.
+    return { instance: shared.instance, conn: await shared.instance.connect(), dedicated: true };
+  }
+
+  private async sharedHandle(connectionString: string, _options: ConnectionOptions): Promise<DuckHandle> {
     assertSafeEmbeddedDatabasePath(connectionString);
     let pending = this.handles.get(connectionString);
     if (!pending) {
@@ -76,8 +89,12 @@ class DuckDbAdapter implements DriverAdapter {
     return pending;
   }
 
-  async release(_handle: DuckHandle): Promise<void> {
-    // Cached; closed in closeAll().
+  async release(handle: DuckHandle): Promise<void> {
+    // The shared handle is cached and closed in closeAll(). A dedicated
+    // connection closes now, which rolls back what it left open.
+    if (handle?.dedicated) {
+      try { handle.conn?.closeSync?.(); } catch { /* ignore */ }
+    }
   }
 
   async query<T = Record<string, unknown>>(handle: DuckHandle, sql: string, params: readonly unknown[]): Promise<T[]> {

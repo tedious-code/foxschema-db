@@ -135,3 +135,91 @@ describe('mongodb adapter · what reaches the driver', () => {
     ]);
   });
 });
+
+/**
+ * Verified live on 2026-12-07: `DELETE … WHERE $comment = 'x'` and
+ * `WHERE name = ?` with `{"$ne": null}` each deleted every document, and
+ * `$where` ran server-side JavaScript. Nothing operator-shaped may reach the
+ * driver — not as a field name, not as a bound value — in any clause.
+ */
+describe('mongodb adapter · no operator reaches the driver', () => {
+  function writer() {
+    const calls: string[] = [];
+    const collection = {
+      find: vi.fn(() => {
+        calls.push('find');
+        const cursor = { skip: () => cursor, limit: () => cursor, toArray: async () => [] };
+        return cursor;
+      }),
+      insertOne: vi.fn(async () => (calls.push('insertOne'), { insertedId: 'x' })),
+      updateMany: vi.fn(async () => (calls.push('updateMany'), { modifiedCount: 1, matchedCount: 1 })),
+      deleteMany: vi.fn(async () => (calls.push('deleteMany'), { deletedCount: 1 })),
+    };
+    (mongoDbAdapter as any).mod = { ObjectId: class {} };
+    const connection = { database: 'app', client: { db: () => ({ collection: () => collection }) } };
+    return { connection, calls, collection };
+  }
+
+  afterEach(() => {
+    (mongoDbAdapter as any).mod = undefined;
+  });
+
+  it.each([
+    ["DELETE FROM people WHERE $comment = 'x'"],
+    ['DELETE FROM people WHERE $expr = TRUE'],
+    ["DELETE FROM people WHERE $where = 'sleep(1500) || false'"],
+    ['DELETE FROM people WHERE "$expr" = TRUE'],
+    ["DELETE FROM people WHERE a.$where = 'x'"],
+    ["UPDATE people SET plan = 'x' WHERE $comment = 'x'"],
+    ['UPDATE people SET $expr = 1 WHERE name = \'a\''],
+    ["INSERT INTO people ($expr, name) VALUES (1, 'x')"],
+    ["SELECT * FROM people WHERE $where = 'sleep(1500) || false'"],
+  ])('refuses a $ field name: %s', async (sql) => {
+    const { connection, calls } = writer();
+    await expect(mongoDbAdapter.query(connection, sql, [])).rejects.toThrow(/may not start with `\$`/);
+    expect(calls).toEqual([]);
+  });
+
+  it.each([
+    ['DELETE WHERE', 'DELETE FROM people WHERE name = ?', [{ $ne: null }]],
+    ['DELETE WHERE $gt', 'DELETE FROM people WHERE name = ?', [{ $gt: '' }]],
+    ['DELETE WHERE _id', 'DELETE FROM people WHERE _id = ?', [{ $exists: true }]],
+    ['DELETE WHERE array', 'DELETE FROM people WHERE name = ?', [['a', 'b']]],
+    ['DELETE WHERE plain object', 'DELETE FROM people WHERE name = ?', [{ first: 'a' }]],
+    ['UPDATE WHERE', "UPDATE people SET plan = 'x' WHERE name = ?", [{ $ne: null }]],
+    ['SELECT WHERE', 'SELECT * FROM people WHERE name = ?', [{ $regex: '.*' }]],
+  ])('refuses an object bound into a filter (%s)', async (_label, sql, params) => {
+    const { connection, calls } = writer();
+    await expect(mongoDbAdapter.query(connection, sql, params)).rejects.toThrow(/scalar/);
+    expect(calls).toEqual([]);
+  });
+
+  it.each([
+    ['UPDATE SET', "UPDATE people SET plan = ? WHERE name = 'a'", [{ $gt: '' }]],
+    ['UPDATE SET nested', "UPDATE people SET plan = ? WHERE name = 'a'", [{ tier: { $inc: 1 } }]],
+    ['INSERT', 'INSERT INTO people (name, plan) VALUES (?, ?)', ['a', { $expr: 1 }]],
+    ['INSERT inside an array', 'INSERT INTO people (name, tags) VALUES (?, ?)', ['a', [{ $where: 'x' }]]],
+  ])('refuses a stored value with a $ key (%s)', async (_label, sql, params) => {
+    const { connection, calls } = writer();
+    await expect(mongoDbAdapter.query(connection, sql, params)).rejects.toThrow(/key starting with `\$`/);
+    expect(calls).toEqual([]);
+  });
+
+  it('stores a nested document and an array as written — data migrate copies them', async () => {
+    const { connection, collection } = writer();
+    const address = { city: 'Oslo', geo: { lat: 59.9, lon: 10.7 } };
+    const tags = ['a', { kind: 'b' }];
+    await mongoDbAdapter.query(connection, 'INSERT INTO people (name, address, tags) VALUES (?, ?, ?)', ['ana', address, tags]);
+    await mongoDbAdapter.query(connection, 'UPDATE people SET address = ?, tags = ? WHERE name = ?', [address, tags, 'ana']);
+    expect(collection.insertOne).toHaveBeenCalledWith({ name: 'ana', address, tags });
+    expect(collection.updateMany).toHaveBeenCalledWith({ name: 'ana' }, { $set: { address, tags } });
+  });
+
+  it('still writes scalar parameters', async () => {
+    const { connection, calls } = writer();
+    await mongoDbAdapter.query(connection, 'DELETE FROM people WHERE name = ?', ['a']);
+    await mongoDbAdapter.query(connection, 'UPDATE people SET plan = ?, at = ? WHERE name = ?', ['gold', new Date(0), 'a']);
+    await mongoDbAdapter.query(connection, 'INSERT INTO people (name, n, ok) VALUES (?, ?, ?)', ['b', 2, true]);
+    expect(calls).toEqual(['deleteMany', 'updateMany', 'insertOne']);
+  });
+});

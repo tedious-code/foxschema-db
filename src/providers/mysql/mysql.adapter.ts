@@ -1,8 +1,71 @@
 import { type ConnectionOptions, type DriverAdapter } from '@foxschema/sql';
 import { BoundedPoolCache, disposePoolEndOrClose } from '../../cores/pool-cache.js';
-import { guardPoolErrors } from '../../cores/pool-error-guard.js';
+import { guardClientErrors, guardPoolErrors } from '../../cores/pool-error-guard.js';
 import { connectTimeoutMs } from '../../cores/timeouts.js';
 import { requireDriver } from '../../cores/driver-loader.js';
+
+/** OK-packet server status bits (MySQL `SERVER_STATUS_*`). */
+const SERVER_STATUS_IN_TRANS = 1;
+const SERVER_STATUS_AUTOCOMMIT = 2;
+
+/**
+ * What Fox knows about a connection's session, kept on the connection object.
+ *
+ * mysql2 keeps no transaction flag. Every OK packet (BEGIN, COMMIT, DML, DDL,
+ * SET) carries the server status, so the last one seen says whether a
+ * transaction is open and whether autocommit is on. A SELECT carries none and
+ * changes neither — except under autocommit = 0, where it opens a transaction
+ * the client never hears about.
+ */
+interface SessionFlags {
+  /** Server status of the last OK packet; undefined until one arrives. */
+  status?: number;
+  /** Opened with beginTransaction (mysql2 runs START TRANSACTION internally). */
+  adapterTx?: boolean;
+  /** Ran a statement whose locks outlive it: LOCK TABLES, FLUSH … WITH READ LOCK, XA START. */
+  holdsLocks?: boolean;
+}
+
+const SESSION = Symbol('foxMysqlSession');
+
+/** Statements that leave locks (or an XA branch) on the session after they return. */
+const SESSION_LOCK =
+  /^\s*(?:lock\s+(?:tables?|instance)\b|flush\s+tables?\b[^;]*\bwith\s+read\s+lock\b|xa\s+(?:start|begin)\b)/i;
+
+/** `sql` without the whitespace and comments in front of its first keyword. */
+function stripLeadingComments(sql: string): string {
+  let i = 0;
+  while (i < sql.length) {
+    if (/\s/.test(sql[i]!)) { i++; continue; }
+    if (sql.startsWith('/*', i)) {
+      const end = sql.indexOf('*/', i + 2);
+      if (end < 0) return '';
+      i = end + 2;
+      continue;
+    }
+    if (sql.startsWith('--', i) || sql[i] === '#') {
+      const end = sql.indexOf('\n', i);
+      if (end < 0) return '';
+      i = end + 1;
+      continue;
+    }
+    break;
+  }
+  return sql.slice(i);
+}
+
+function sessionOf(connection: any): SessionFlags {
+  return (connection[SESSION] ??= {});
+}
+
+/** The OK-packet header mysql2 returned, if any — the last one for a CALL. */
+function okHeader(rows: unknown): { serverStatus?: number } | undefined {
+  const last = Array.isArray(rows) ? rows[rows.length - 1] : rows;
+  if (last && typeof last === 'object' && !Array.isArray(last) && typeof (last as any).serverStatus === 'number') {
+    return last as { serverStatus: number };
+  }
+  return undefined;
+}
 
 /**
  * MySQL / MariaDB adapter — connection pooling via mysql2's promise API.
@@ -46,6 +109,11 @@ class MysqlAdapter implements DriverAdapter {
       });
       // Tag so release() knows to fully close it instead of returning to a pool.
       conn.__dedicated = true;
+      // An editor session holds this connection idle for minutes. Dropped then
+      // (KILL, wait_timeout, a restart), mysql2 emits 'error' with no command to
+      // fail; unheard, Node throws and the API process dies. The session's next
+      // statement still fails and says the connection is gone.
+      guardClientErrors(conn, 'mysql');
       return conn;
     }
 
@@ -69,13 +137,54 @@ class MysqlAdapter implements DriverAdapter {
     if (!connection) return;
     if (connection.__dedicated) {
       await connection.end();
-    } else if (typeof connection.release === 'function') {
-      connection.release();
+      return;
     }
+    // mysql2's pool does not reset a released connection: one handed back in a
+    // transaction, with autocommit off, or holding table locks stays that way
+    // for the next borrower. Destroy it; the pool opens a fresh one, and the
+    // server rolls back what the closed session left open.
+    if (this.sessionIsDirty(connection) && typeof connection.destroy === 'function') {
+      connection.destroy();
+      return;
+    }
+    if (typeof connection.release === 'function') connection.release();
+  }
+
+  private sessionIsDirty(connection: any): boolean {
+    const s = sessionOf(connection);
+    if (s.adapterTx || s.holdsLocks) return true;
+    if (s.status === undefined) return false;
+    return (s.status & SERVER_STATUS_IN_TRANS) !== 0 || (s.status & SERVER_STATUS_AUTOCOMMIT) === 0;
+  }
+
+  /** Record what `sql` and its reply say about the session. */
+  private observe(connection: any, sql: string, rows: unknown): void {
+    const s = sessionOf(connection);
+    const header = okHeader(rows);
+    if (header) {
+      s.status = header.serverStatus;
+      if ((header.serverStatus! & SERVER_STATUS_IN_TRANS) === 0) s.adapterTx = false;
+    }
+    if (SESSION_LOCK.test(stripLeadingComments(sql))) s.holdsLocks = true;
+  }
+
+  /**
+   * From the last OK packet: `open` while the server reports a transaction,
+   * `idle` when it reports none with autocommit on. `unknown` before any OK
+   * packet, and with autocommit off (a SELECT may have opened one silently).
+   */
+  transactionState(connection: any): 'idle' | 'open' | 'failed' | 'unknown' {
+    if (!connection) return 'unknown';
+    const s = sessionOf(connection);
+    if (s.adapterTx) return 'open';
+    if (s.status === undefined) return 'unknown';
+    if ((s.status & SERVER_STATUS_IN_TRANS) !== 0) return 'open';
+    return (s.status & SERVER_STATUS_AUTOCOMMIT) !== 0 ? 'idle' : 'unknown';
   }
 
   async query<T = Record<string, unknown>>(connection: any, sql: string, params: readonly unknown[]): Promise<T[]> {
     const [rows] = await connection.query(sql, params as unknown[]);
+    this.observe(connection, sql, rows);
     return rows as T[];
   }
 
@@ -90,6 +199,7 @@ class MysqlAdapter implements DriverAdapter {
       values: params as unknown[],
       rowsAsArray: true,
     });
+    this.observe(connection, sql, rows);
     return {
       columns: ((fields ?? []) as { name: string }[]).map((f) => f.name),
       rows: (rows ?? []) as unknown[][],
@@ -98,14 +208,23 @@ class MysqlAdapter implements DriverAdapter {
 
   async beginTransaction(connection: any): Promise<void> {
     await connection.beginTransaction();
+    sessionOf(connection).adapterTx = true;
   }
 
   async commitTransaction(connection: any): Promise<void> {
     await connection.commit();
+    this.endAdapterTx(connection);
   }
 
   async rollbackTransaction(connection: any): Promise<void> {
     await connection.rollback();
+    this.endAdapterTx(connection);
+  }
+
+  private endAdapterTx(connection: any): void {
+    const s = sessionOf(connection);
+    s.adapterTx = false;
+    if (s.status !== undefined) s.status &= ~SERVER_STATUS_IN_TRANS;
   }
 
   async setCurrentSchema(connection: any, schema: string): Promise<void> {
