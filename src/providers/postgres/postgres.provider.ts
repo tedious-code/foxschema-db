@@ -1,4 +1,5 @@
 import { ConnectionFactory } from '../../cores/connection-factory.js';
+import { loggableError } from '../../cores/credential-redaction.js';
 import { dbSchemaToTableSchemas, rolesToTableSchemas, roleSkippedWarning, groupForeignKeyRows, errorMessage } from '@foxschema/sql';
 import {
   type ConnectionOptions,
@@ -56,7 +57,7 @@ export class PostgresProvider implements SchemaProvider {
       return true;
     } catch (error) {
       const message = errorMessage(error);
-      console.error('Error testing postgres connection:', error);
+      console.error('Error testing postgres connection:', loggableError(error));
       throw new Error(message);
     }
   }
