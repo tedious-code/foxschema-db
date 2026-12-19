@@ -31,6 +31,7 @@ export { openDatabase, queryOnce, type OpenDatabase } from './cores/open-databas
 export { DriverDetector, readInstalledPackageVersion } from './cores/driver-detector.js';
 export { driverLoadReason, driverRequire, redactInstallPaths, requireDriver } from './cores/driver-loader.js';
 export { assertSafeIdentifier } from './cores/sql-identifier.js';
+export { loggableError, redactCredentials } from './cores/credential-redaction.js';
 export {
   assertSafeEmbeddedDatabasePath,
   isProtectedEmbeddedDatabasePath,

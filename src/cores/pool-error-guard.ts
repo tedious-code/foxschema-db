@@ -1,3 +1,5 @@
+import { loggableError } from './credential-redaction.js';
+
 /**
  * Keep a driver pool's `'error'` event from killing the process.
  *
@@ -21,7 +23,7 @@ export function guardPoolErrors<T>(pool: T, label: string): T {
   };
   if (typeof emitter.on !== 'function') return pool;
   emitter.on('error', (err: Error) => {
-    console.error(`[${label}] idle pool client error (recovering):`, err?.message ?? err);
+    console.error(`[${label}] idle pool client error (recovering):`, loggableError(err?.message ?? err));
   });
   return pool;
 }
@@ -62,7 +64,7 @@ export function guardClientErrors<T>(client: T, label: string): T {
   if (guarded.has(client as object)) return client;
   guarded.add(client as object);
   emitter.on('error', (err: Error) => {
-    console.error(`[${label}] client error (connection dropped):`, err?.message ?? err);
+    console.error(`[${label}] client error (connection dropped):`, loggableError(err?.message ?? err));
   });
   return client;
 }

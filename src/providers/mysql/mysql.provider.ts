@@ -1,4 +1,5 @@
 import { ConnectionFactory } from '../../cores/connection-factory.js';
+import { loggableError } from '../../cores/credential-redaction.js';
 import { dbSchemaToTableSchemas, rolesToTableSchemas, groupRoleRows, roleSkippedWarning, errorMessage } from '@foxschema/sql';
 import {
   type SchemaProvider,
@@ -77,7 +78,7 @@ export class MysqlProvider implements SchemaProvider {
       return true;
     } catch (error) {
       const message = errorMessage(error);
-      console.error(`Error testing ${this.provider} connection:`, error);
+      console.error(`Error testing ${this.provider} connection:`, loggableError(error));
       throw new Error(message);
     }
   }
