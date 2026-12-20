@@ -106,6 +106,30 @@ describe('duckDbAdapter backup folder', () => {
       duckDbAdapter.query(handle, "SET allowed_directories = ['/']", []),
     ).rejects.toThrow(/configuration has been locked/i);
   });
+
+  // 2026-12-07: "Run backup now" failed on a default install — nothing
+  // created ./backups, and EXPORT DATABASE cannot write into a missing folder.
+  it('creates the backups folder when a backup runs, on a default install', async () => {
+    const fresh = join(root, 'fresh-install', 'backups');
+    process.env.FOX_DUCKDB_BACKUP_DIR = fresh;
+    const handle = await duckDbAdapter.acquire(join(root, 'fresh.duckdb'), {}, false);
+    await duckDbAdapter.query(handle, 'CREATE TABLE t AS SELECT 1 AS x', []);
+    expect(existsSync(fresh)).toBe(false);
+    await duckDbAdapter.query(handle, `EXPORT DATABASE ${sq(join(fresh, 'b1'))} (FORMAT PARQUET)`, []);
+    expect(existsSync(join(fresh, 'b1', 't.parquet'))).toBe(true);
+    await duckDbAdapter.release(handle);
+  });
+
+  it('says which folder to create when it cannot create the backups folder', async () => {
+    const blocker = join(root, 'not-a-folder');
+    writeFileSync(blocker, '');
+    process.env.FOX_DUCKDB_BACKUP_DIR = join(blocker, 'backups');
+    const handle = await duckDbAdapter.acquire(join(root, 'blocked.duckdb'), {}, false);
+    await expect(
+      duckDbAdapter.query(handle, `EXPORT DATABASE ${sq(join(blocker, 'backups', 'b1'))} (FORMAT PARQUET)`, []),
+    ).rejects.toThrow(/backups folder .*not-a-folder.*FOX_DUCKDB_BACKUP_DIR/is);
+    await duckDbAdapter.release(handle);
+  });
 });
 
 /**

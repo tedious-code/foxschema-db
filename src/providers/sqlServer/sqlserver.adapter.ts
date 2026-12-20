@@ -3,6 +3,7 @@ import { BoundedPoolCache, disposePoolEndOrClose } from '../../cores/pool-cache.
 import { guardPoolErrors } from '../../cores/pool-error-guard.js';
 import { buildMssqlPoolConfig } from './sqlserver.config.js';
 import { requireDriver } from '../../cores/driver-loader.js';
+import { AffectedRowsLog } from '../../cores/affected-rows.js';
 
 /**
  * `dedicated` marks a handle that owns its pool (one connection). `established`
@@ -45,6 +46,86 @@ function closeConnectionsReleasedInTransaction(pool: any): void {
   };
 }
 
+/** Words that make a statement change rows; without one, no count is reported. */
+const MSSQL_DML = /\b(?:INSERT|UPDATE|DELETE|MERGE)\b/i;
+
+/**
+ * The statement's own affected-row count from mssql's `rowsAffected`.
+ *
+ * One entry per statement the server ran, triggers included: an UPDATE of 2
+ * rows with an audit trigger reports `[2, 0, 2]` — the trigger's statements
+ * first, the UPDATE's own count last (checked live). The last entry is the
+ * statement's. A `DECLARE @x int = 1` reports `[1]` and changed nothing, so a
+ * statement with no INSERT / UPDATE / DELETE / MERGE reports no count. A batch
+ * of several writes reports its last one's (the editor sends one statement at
+ * a time). Empty (DDL, `SET NOCOUNT ON`) is no count.
+ */
+function mssqlRowsAffected(result: any, sql: string): number | undefined {
+  const counts = result?.rowsAffected;
+  if (!Array.isArray(counts) || counts.length === 0 || !MSSQL_DML.test(sql)) return undefined;
+  const last = counts[counts.length - 1];
+  return typeof last === 'number' ? last : undefined;
+}
+
+const pad = (n: number, width = 2) => String(n).padStart(width, '0');
+
+/**
+ * A zoneless SQL Server temporal as the text SQL Server shows.
+ *
+ * mssql reads date, datetime, datetime2, smalldatetime and time in UTC
+ * (useUTC), so the UTC fields are the stored value; the editor serialised the
+ * Date as `2024-03-05T00:00:00.000Z`. datetime2 and time keep their digits
+ * past the millisecond on tedious' `nanosecondsDelta`, so all `scale` digits
+ * are written. datetimeoffset is an instant and stays a Date.
+ */
+function mssqlTemporalText(value: unknown, declaration: string, scale: number | undefined): unknown {
+  if (!(value instanceof Date) || Number.isNaN(value.getTime())) return value;
+  const date = `${pad(value.getUTCFullYear(), 4)}-${pad(value.getUTCMonth() + 1)}-${pad(value.getUTCDate())}`;
+  if (declaration === 'date') return date;
+  let clock = `${pad(value.getUTCHours())}:${pad(value.getUTCMinutes())}:${pad(value.getUTCSeconds())}`;
+  if (declaration === 'datetime') {
+    clock += `.${pad(value.getUTCMilliseconds(), 3)}`;
+  } else if (declaration === 'datetime2' || declaration === 'time') {
+    const digits = scale ?? 7;
+    if (digits > 0) {
+      const ns = Number((value as { nanosecondsDelta?: unknown }).nanosecondsDelta) || 0;
+      const ticks = Math.round(value.getUTCMilliseconds() * 10_000 + ns * 1e7);
+      clock += `.${pad(ticks, 7).slice(0, digits)}`;
+    }
+  }
+  return declaration === 'time' ? clock : `${date} ${clock}`;
+}
+
+const MSSQL_ZONELESS = new Set(['date', 'datetime', 'datetime2', 'smalldatetime', 'time']);
+
+type MssqlColumnMeta = { name: string; index?: number; scale?: number; type?: { declaration?: string } };
+
+/** Column metadata as a list in result order, from either of mssql's shapes. */
+function mssqlColumns(meta: unknown): MssqlColumnMeta[] {
+  if (Array.isArray(meta)) return meta as MssqlColumnMeta[];
+  if (meta && typeof meta === 'object') {
+    return (Object.values(meta) as MssqlColumnMeta[]).sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
+  }
+  return [];
+}
+
+/** Rewrite zoneless temporal cells as text, in place (`mssqlTemporalText`). */
+function zonelessTemporalsAsText(rows: unknown, meta: unknown, positional: boolean): void {
+  if (!Array.isArray(rows) || rows.length === 0) return;
+  const temporal = mssqlColumns(meta)
+    .map((c, i) => ({ c, i }))
+    .filter(({ c }) => MSSQL_ZONELESS.has(String(c.type?.declaration ?? '').toLowerCase()));
+  if (temporal.length === 0) return;
+  for (const row of rows) {
+    if (!row || typeof row !== 'object') continue;
+    for (const { c, i } of temporal) {
+      const key: string | number = positional ? i : c.name;
+      const cells = row as Record<string | number, unknown>;
+      cells[key] = mssqlTemporalText(cells[key], String(c.type!.declaration).toLowerCase(), c.scale);
+    }
+  }
+}
+
 /**
  * SQL Server adapter via mssql. mssql's Request objects are created per-query
  * from a pool or transaction — there is no persistent "connection" object to
@@ -64,6 +145,7 @@ export class MssqlAdapter implements DriverAdapter {
 
   private pools = new BoundedPoolCache<any>(disposePoolEndOrClose);
   private driver: any;
+  private affected = new AffectedRowsLog();
 
   private load(): any {
     if (this.driver) return this.driver;
@@ -194,6 +276,8 @@ export class MssqlAdapter implements DriverAdapter {
 
     if (this.runsAsBatch(handle, params)) {
       const result = await req.batch(sql);
+      this.affected.record(handle, mssqlRowsAffected(result, sql));
+      zonelessTemporalsAsText(result.recordset, result.recordset?.columns, false);
       return (result.recordset ?? []) as T[];
     }
 
@@ -201,7 +285,16 @@ export class MssqlAdapter implements DriverAdapter {
     params.forEach((value, i) => req.input(`p${i}`, value));
 
     const result = await req.query(sql);
-    return result.recordset as T[];
+    this.affected.record(handle, mssqlRowsAffected(result, sql));
+    zonelessTemporalsAsText(result.recordset, result.recordset?.columns, false);
+    // A statement that returns no rows (KILL, UPDATE STATISTICS, DML) has no
+    // recordset: that is an empty result, not a failure.
+    return (result.recordset ?? []) as T[];
+  }
+
+  /** mssql's `rowsAffected` of the last request on this handle (cores/affected-rows.ts). */
+  affectedRows(handle: MssqlHandle): number | undefined {
+    return this.affected.read(handle);
   }
 
   /**
@@ -220,9 +313,11 @@ export class MssqlAdapter implements DriverAdapter {
     if (!batch) params.forEach((value, i) => req.input(`p${i}`, value));
 
     const result = batch ? await req.batch(sql) : await req.query(sql);
+    this.affected.record(handle, mssqlRowsAffected(result, sql));
     // `columns` is [[{name}, …]] — one entry per recordset. batch() does not
     // return it; the recordset carries the same list.
-    const meta = (result.columns?.[0] ?? result.recordset?.columns ?? []) as { name: string }[];
+    const meta = mssqlColumns(result.columns?.[0] ?? result.recordset?.columns);
+    zonelessTemporalsAsText(result.recordset, meta, true);
     return {
       columns: meta.map((c) => c.name),
       rows: (result.recordset ?? []) as unknown as unknown[][],

@@ -162,3 +162,56 @@ describe.each([
     expect(a.transactionState?.({})).toBe('unknown');
   });
 });
+
+/**
+ * 2026-12-07 (found on MySQL and Oracle; pg did the same): `date` and
+ * zoneless `timestamp` came back shifted by the API server's time zone —
+ * pg builds a JS Date in local time and the editor serialises it in UTC, so
+ * `2024-01-15 10:20:30` read as `2024-01-15T17:20:30.000Z` and wrote back
+ * seven hours off. They are read as PostgreSQL's text; `timestamptz` is an
+ * instant and stays a Date.
+ */
+describe.each([
+  ['postgres', postgresAdapter],
+  ['redshift', redshiftAdapter],
+])('%s adapter dates and times', (name, adapter) => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('reads date and timestamp as text, on pooled and dedicated connections', async () => {
+    const configs: any[] = [];
+    const ClientCtor = class extends EventEmitter {
+      connect = vi.fn(async () => undefined);
+      end = vi.fn(async () => undefined);
+      constructor(config: unknown) {
+        super();
+        configs.push(config);
+      }
+    };
+    const pool = new FakePool();
+    const PoolCtor = class {
+      constructor(config: unknown) {
+        configs.push(config);
+        return pool as unknown as object;
+      }
+    };
+    const defaultParser = (text: string) => new Date(text);
+    vi.spyOn(adapter as never as { load: () => unknown }, 'load').mockReturnValue({
+      Pool: PoolCtor,
+      Client: ClientCtor,
+      types: { getTypeParser: () => defaultParser },
+    });
+    const a = adapter as never as { acquire: (cs: string, o: unknown, p: boolean) => Promise<unknown> };
+    const cs = `postgresql://u:p@localhost:5432/db_${name}_dates_${Date.now()}`;
+    await a.acquire(cs, {}, true);
+    await a.acquire(cs, {}, false);
+    expect(configs).toHaveLength(2);
+    for (const config of configs) {
+      const parse = (oid: number, text: string) => config.types.getTypeParser(oid, 'text')(text);
+      expect(parse(1082, '2024-01-15')).toBe('2024-01-15');
+      expect(parse(1114, '2024-01-15 10:20:30.123456')).toBe('2024-01-15 10:20:30.123456');
+      expect(parse(1184, '2024-01-15 10:20:30+00')).toBeInstanceOf(Date);
+    }
+  });
+});

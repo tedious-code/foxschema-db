@@ -184,3 +184,37 @@ describe('mysql adapter · a dedicated connection that dies while idle', () => {
     await mysqlAdapter.release(c);
   });
 });
+
+/**
+ * 2026-12-07: DATE and DATETIME came back shifted by the API server's time
+ * zone (`2024-01-15` as `2024-01-15T07:00:00.000Z`): mysql2 builds a JS Date
+ * in local time, and the editor serialises it in UTC. The shifted text then
+ * failed to write back (grid Save, data migrate). The engine's own text is
+ * what the editor shows and writes back.
+ */
+describe('mysql adapter · dates and times are the engine text', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('asks mysql2 for date strings on pooled and dedicated connections', async () => {
+    const configs: Record<string, unknown>[] = [];
+    const conn = fakeConnection({});
+    const driver = {
+      createPool: vi.fn((config: Record<string, unknown>) => {
+        configs.push(config);
+        return { on: vi.fn(), getConnection: async () => conn, end: async () => undefined };
+      }),
+      createConnection: vi.fn(async (config: Record<string, unknown>) => {
+        configs.push(config);
+        return { ...conn, on: vi.fn() };
+      }),
+    };
+    vi.spyOn(mysqlAdapter as never as { load: () => unknown }, 'load').mockReturnValue(driver);
+    const cs = `mysql://u:p@h:3306/dates_${Date.now()}`;
+    await mysqlAdapter.acquire(cs, {}, true);
+    await mysqlAdapter.acquire(cs, {}, false);
+    expect(configs).toHaveLength(2);
+    for (const config of configs) expect(config).toMatchObject({ dateStrings: true });
+  });
+});

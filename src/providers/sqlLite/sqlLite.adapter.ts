@@ -1,6 +1,7 @@
 import { assertSafeSqliteSql, type ConnectionOptions, type DriverAdapter } from '@foxschema/sql';
 import { requireDriver } from '../../cores/driver-loader.js';
 import { assertSafeEmbeddedDatabasePath } from '../../cores/embedded-db-guard.js';
+import { AffectedRowsLog } from '../../cores/affected-rows.js';
 
 /**
  * SQLite adapter via better-sqlite3 (synchronous API, wrapped in Promises).
@@ -14,6 +15,7 @@ class SqliteAdapter implements DriverAdapter {
 
   private dbs = new Map<string, any>();
   private driver: any;
+  private affected = new AffectedRowsLog();
 
   private load(): any {
     if (this.driver) return this.driver;
@@ -75,10 +77,16 @@ class SqliteAdapter implements DriverAdapter {
     // "This statement does not return data. Use run() instead" for anything
     // that isn't a SELECT-like read. `stmt.reader` tells us which to call.
     if (!stmt.reader) {
-      stmt.run(...params);
+      this.affected.record(db, stmt.run(...params)?.changes);
       return [] as T[];
     }
+    this.affected.record(db, undefined);
     return stmt.all(...params) as T[];
+  }
+
+  /** better-sqlite3's `changes` of the last write on this handle (cores/affected-rows.ts). */
+  affectedRows(db: any): number | undefined {
+    return this.affected.read(db);
   }
 
   async beginTransaction(db: any): Promise<void> {

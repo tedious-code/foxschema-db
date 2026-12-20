@@ -6,6 +6,7 @@ import {
 } from '../../cores/pool-cache.js';
 import { connectTimeoutSeconds } from '../../cores/timeouts.js';
 import { requireDriver } from '../../cores/driver-loader.js';
+import { AffectedRowsLog } from '../../cores/affected-rows.js';
 
 /**
  * `inTransaction` is set by beginTransaction and cleared by commit/rollback.
@@ -14,6 +15,26 @@ import { requireDriver } from '../../cores/driver-loader.js';
 type OracleHandle =
   | { _type: 'pool'; pool: any; conn: any; inTransaction?: boolean }
   | { _type: 'tx'; conn: any; inTransaction?: boolean };
+
+const pad = (n: number, width = 2) => String(n).padStart(width, '0');
+
+/**
+ * A zoneless DATE or TIMESTAMP as its wall-clock text.
+ *
+ * Thin mode decodes these into a JS Date built from local-time fields, and
+ * `toISOString()` (the editor's serialisation) then shifted them by the API
+ * server's offset — `2024-01-15 00:00:00` showed as `2024-01-15T07:00:00.000Z`
+ * on a UTC-7 server. The local fields are what was stored. Thin mode keeps
+ * milliseconds only, so a TIMESTAMP's digits past the third are not here.
+ */
+function wallClockText(value: Date | null, withFraction: boolean): string | null {
+  if (!(value instanceof Date) || Number.isNaN(value.getTime())) return value as null;
+  const text =
+    `${pad(value.getFullYear(), 4)}-${pad(value.getMonth() + 1)}-${pad(value.getDate())} ` +
+    `${pad(value.getHours())}:${pad(value.getMinutes())}:${pad(value.getSeconds())}`;
+  const ms = value.getMilliseconds();
+  return withFraction && ms > 0 ? `${text}.${pad(ms, 3)}` : text;
+}
 
 /**
  * Oracle adapter via oracledb. Requires Oracle Instant Client to be installed
@@ -26,11 +47,30 @@ class OracleAdapter implements DriverAdapter {
 
   private pools = new BoundedPoolCache<any>(disposePoolEndOrClose);
   private driver: any;
+  private affected = new AffectedRowsLog();
 
   private load(): any {
     if (this.driver) return this.driver;
     this.driver = requireDriver(this.packageName, this.dialect);
     return this.driver;
+  }
+
+  /**
+   * Read DATE and TIMESTAMP as wall-clock text (`wallClockText`). Zoned
+   * timestamps are instants and stay Dates, which serialise correctly in UTC.
+   * Per statement: fetchAsString cannot do it — thin mode ignores the session
+   * format and returns `Date.toString()`.
+   *
+   * The session's NLS_DATE_FORMAT is left alone: the user's own SQL may rely on
+   * `'01-JAN-24'`. Fox's writes name the format instead (TO_DATE /
+   * TO_TIMESTAMP in the grid and data migrate, rowDml `boundValue`).
+   */
+  private fetchTypeHandler(oracledb: any) {
+    return (meta: { dbType: unknown }) => {
+      if (meta.dbType === oracledb.DB_TYPE_DATE) return { converter: (v: Date | null) => wallClockText(v, false) };
+      if (meta.dbType === oracledb.DB_TYPE_TIMESTAMP) return { converter: (v: Date | null) => wallClockText(v, true) };
+      return undefined;
+    };
   }
 
   async acquire(connectionString: string, options: ConnectionOptions, pooled: boolean): Promise<OracleHandle> {
@@ -96,11 +136,19 @@ class OracleAdapter implements DriverAdapter {
     // explicit transaction (editor, grid Save, Data Peek) reported success and
     // was then lost. Inside beginTransaction … commit/rollback the caller
     // decides, so the statement must not commit itself.
+    const oracledb = this.load();
     const result = await conn.execute(sql, params as any[], {
-      outFormat: this.load().OUT_FORMAT_OBJECT,
+      outFormat: oracledb.OUT_FORMAT_OBJECT,
       autoCommit: !handle.inTransaction,
+      fetchTypeHandler: this.fetchTypeHandler(oracledb),
     });
+    this.affected.record(handle, result.rowsAffected);
     return (result.rows ?? []) as T[];
+  }
+
+  /** oracledb's `rowsAffected` of the last DML on this handle (cores/affected-rows.ts). */
+  affectedRows(handle: OracleHandle): number | undefined {
+    return this.affected.read(handle);
   }
 
   async beginTransaction(handle: OracleHandle): Promise<void> {

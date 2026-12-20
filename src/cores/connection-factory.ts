@@ -42,6 +42,11 @@ interface TransactionStateAdapter extends DriverAdapter {
   transactionState?(connection: unknown): TransactionState;
 }
 
+/** An adapter that keeps the driver's affected-row count of the last statement (cores/affected-rows.ts). */
+interface AffectedRowsAdapter extends DriverAdapter {
+  affectedRows?(connection: unknown): number | undefined;
+}
+
 export class ConnectionFactory {
   static async create(
     provider: string,
@@ -173,6 +178,21 @@ export class ConnectionFactory {
       return adapter.transactionState(connection);
     } catch {
       return 'unknown';
+    }
+  }
+
+  /**
+   * How many rows the last statement run on `connection` changed, as the
+   * driver reported it, or undefined when the driver gave no count (a SELECT
+   * on most drivers, DDL) or the adapter keeps none (Db2, DuckDB — whose DML
+   * returns a `Count` row instead — ClickHouse, Redis, MongoDB).
+   */
+  static affectedRows(provider: string, connection: unknown): number | undefined {
+    try {
+      const adapter = getAdapter(provider) as AffectedRowsAdapter;
+      return typeof adapter.affectedRows === 'function' ? adapter.affectedRows(connection) : undefined;
+    } catch {
+      return undefined;
     }
   }
 

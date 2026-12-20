@@ -4,7 +4,8 @@ import { BoundedPoolCache, disposePoolEndOrClose } from '../../cores/pool-cache.
 import { guardClientErrors, guardPoolErrors } from '../../cores/pool-error-guard.js';
 import { connectTimeoutMs } from '../../cores/timeouts.js';
 import { requireDriver } from '../../cores/driver-loader.js';
-import { pgTransactionState } from '../postgres/postgres.adapter.js';
+import { pgRowCount, pgTransactionState, pgTypesKeepingZonelessText } from '../postgres/postgres.adapter.js';
+import { AffectedRowsLog } from '../../cores/affected-rows.js';
 
 class RedshiftAdapter implements DriverAdapter {
   readonly dialect = 'redshift';
@@ -12,6 +13,7 @@ class RedshiftAdapter implements DriverAdapter {
 
   private pools = new BoundedPoolCache<any>(disposePoolEndOrClose);
   private driver: any;
+  private affected = new AffectedRowsLog();
 
   private load(): any {
     if (this.driver) return this.driver;
@@ -26,7 +28,12 @@ class RedshiftAdapter implements DriverAdapter {
     if (!pooled) {
       const pg = this.load();
       const client = guardClientErrors(
-        new pg.Client({ connectionString, connectionTimeoutMillis: connectTimeoutMs(options, 10_000), ssl }),
+        new pg.Client({
+          connectionString,
+          connectionTimeoutMillis: connectTimeoutMs(options, 10_000),
+          ssl,
+          types: pgTypesKeepingZonelessText(pg),
+        }),
         'redshift'
       );
       await client.connect();
@@ -42,6 +49,7 @@ class RedshiftAdapter implements DriverAdapter {
         idleTimeoutMillis: options.pool?.idleTimeoutMs ?? 30000,
         connectionTimeoutMillis: connectTimeoutMs(options, 10_000),
         ssl,
+        types: pgTypesKeepingZonelessText(pg),
       });
       return guardPoolErrors(pool, 'redshift');
     });
@@ -71,7 +79,13 @@ class RedshiftAdapter implements DriverAdapter {
 
   async query<T = Record<string, unknown>>(connection: any, sql: string, params: readonly unknown[]): Promise<T[]> {
     const result = await connection.query(sql, params as unknown[]);
+    this.affected.record(connection, pgRowCount(result));
     return result.rows as T[];
+  }
+
+  /** pg's `rowCount` of the last statement on this client (cores/affected-rows.ts). */
+  affectedRows(connection: any): number | undefined {
+    return this.affected.read(connection);
   }
 
   /**
@@ -85,6 +99,7 @@ class RedshiftAdapter implements DriverAdapter {
       values: params as unknown[],
       rowMode: 'array',
     });
+    this.affected.record(connection, pgRowCount(result));
     return {
       columns: (result.fields ?? []).map((f: { name: string }) => f.name),
       rows: (result.rows ?? []) as unknown[][],

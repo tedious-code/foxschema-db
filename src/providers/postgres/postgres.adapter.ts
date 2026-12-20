@@ -4,6 +4,7 @@ import { BoundedPoolCache, disposePoolEndOrClose } from '../../cores/pool-cache.
 import { guardClientErrors, guardPoolErrors } from '../../cores/pool-error-guard.js';
 import { connectTimeoutMs } from '../../cores/timeouts.js';
 import { requireDriver } from '../../cores/driver-loader.js';
+import { AffectedRowsLog } from '../../cores/affected-rows.js';
 
 /** What a pg client's last ReadyForQuery said about its transaction. */
 export function pgTransactionState(connection: any): 'idle' | 'open' | 'failed' | 'unknown' {
@@ -14,6 +15,31 @@ export function pgTransactionState(connection: any): 'idle' | 'open' | 'failed' 
   return 'unknown';
 }
 
+/** pg type OIDs with no time zone: `date` (1082) and `timestamp` (1114). */
+const PG_ZONELESS_TEMPORAL = new Set([1082, 1114]);
+
+/**
+ * pg's type parsers, except `date` and `timestamp`, which stay PostgreSQL's
+ * text. pg turns them into a JS Date in the API server's local time, and the
+ * editor serialises that in UTC: `2024-01-15 10:20:30` read as
+ * `2024-01-15T17:20:30.000Z` on a UTC-7 server, and a grid Save or data
+ * migrate wrote the shifted value back. Neither has a zone, so the text is
+ * the value. `timestamptz` is an instant and stays a Date. Given per client
+ * (pg's `types` option), so no other pg user in the process changes.
+ */
+export function pgTypesKeepingZonelessText(pg: any): { getTypeParser(oid: number, format?: string): unknown } {
+  return {
+    getTypeParser: (oid: number, format?: string) =>
+      PG_ZONELESS_TEMPORAL.has(oid) ? (text: string) => text : pg.types.getTypeParser(oid, format),
+  };
+}
+
+/** pg's count for the statement: the last result's when one query held several. */
+export function pgRowCount(result: any): number | undefined {
+  const last = Array.isArray(result) ? result[result.length - 1] : result;
+  return typeof last?.rowCount === 'number' ? last.rowCount : undefined;
+}
+
 /** node-postgres (pg) adapter — connection pooling via pg.Pool. */
 class PostgresAdapter implements DriverAdapter {
   readonly dialect = 'postgres';
@@ -21,6 +47,7 @@ class PostgresAdapter implements DriverAdapter {
 
   private pools = new BoundedPoolCache<any>(disposePoolEndOrClose);
   private driver: any;
+  private affected = new AffectedRowsLog();
 
   private load(): any {
     if (this.driver) return this.driver;
@@ -31,6 +58,7 @@ class PostgresAdapter implements DriverAdapter {
   private clientConfig(connectionString: string, options: ConnectionOptions): Record<string, unknown> {
     return {
       connectionString,
+      types: pgTypesKeepingZonelessText(this.load()),
       connectionTimeoutMillis: connectTimeoutMs(options, 10_000),
       ssl: options.ssl?.enabled
         ? {
@@ -95,7 +123,13 @@ class PostgresAdapter implements DriverAdapter {
 
   async query<T = Record<string, unknown>>(connection: any, sql: string, params: readonly unknown[]): Promise<T[]> {
     const result = await connection.query(sql, params as unknown[]);
+    this.affected.record(connection, pgRowCount(result));
     return result.rows as T[];
+  }
+
+  /** pg's `rowCount` of the last statement on this client (cores/affected-rows.ts). */
+  affectedRows(connection: any): number | undefined {
+    return this.affected.read(connection);
   }
 
   /**
@@ -109,6 +143,7 @@ class PostgresAdapter implements DriverAdapter {
       values: params as unknown[],
       rowMode: 'array',
     });
+    this.affected.record(connection, pgRowCount(result));
     return {
       columns: (result.fields ?? []).map((f: { name: string }) => f.name),
       rows: (result.rows ?? []) as unknown[][],
