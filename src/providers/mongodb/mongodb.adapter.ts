@@ -87,6 +87,84 @@ function refuseOperatorDocument(column: string, value: unknown, depth = 0): unkn
   return value;
 }
 
+/**
+ * Dotted field names are paths into nested documents, on every clause.
+ *
+ * UPDATE's `$set`, a SELECT projection and a WHERE filter already read
+ * `address.city` as the `city` field of the `address` document — that is
+ * MongoDB's own reading. INSERT used to store it as one literal key named
+ * `address.city`, which none of those could then find. These helpers make
+ * INSERT build the nested document and SELECT return the value under the name
+ * the reader wrote.
+ */
+function refuseOverlappingPaths(columns: readonly string[]): void {
+  for (const a of columns) {
+    for (const b of columns) {
+      if (a !== b && !b.startsWith(`${a}.`)) continue;
+      if (a === b && columns.indexOf(a) === columns.lastIndexOf(a)) continue;
+      throw new Error(
+        a === b
+          ? `MongoDB: INSERT names "${a}" twice.`
+          : `MongoDB: INSERT names both "${a}" and "${b}"; one would overwrite the other.`
+      );
+    }
+  }
+}
+
+/** Set `value` at the dotted `path` of `doc`, creating the documents on the way. */
+function setPath(doc: Record<string, unknown>, path: string, value: unknown): void {
+  const segments = path.split('.');
+  let target = doc;
+  for (const [i, segment] of segments.entries()) {
+    const last = i === segments.length - 1;
+    if (!last && Object.hasOwn(target, segment)) {
+      target = target[segment] as Record<string, unknown>;
+      continue;
+    }
+    // defineProperty, not assignment: a `__proto__` segment must become a
+    // field, never the document's prototype.
+    Object.defineProperty(target, segment, {
+      value: last ? value : {},
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+    if (!last) target = target[segment] as Record<string, unknown>;
+  }
+}
+
+/** The value at a dotted `path`, through arrays the way a MongoDB projection reads them. */
+function valueAt(value: unknown, segments: readonly string[]): unknown {
+  if (segments.length === 0) return value;
+  if (Array.isArray(value)) return value.map((item) => valueAt(item, segments));
+  if (value === null || typeof value !== 'object') return undefined;
+  const [head, ...rest] = segments;
+  return Object.hasOwn(value, head!) ? valueAt((value as Record<string, unknown>)[head!], rest) : undefined;
+}
+
+/**
+ * An ordered insertMany stops at the first row that fails and keeps the rows
+ * before it. The driver's error (E11000 …) did not say that, so a reader saw
+ * a failure and assumed nothing went in. Says how many did, and carries their
+ * ids. Any other error is returned unchanged.
+ */
+function partialInsertError(error: unknown, total: number): unknown {
+  const e = error as {
+    message?: string;
+    insertedCount?: number;
+    insertedIds?: Record<string, unknown>;
+    writeErrors?: Array<{ index?: number }> | { index?: number };
+  };
+  if (typeof e?.insertedCount !== 'number') return error;
+  const first = Array.isArray(e.writeErrors) ? e.writeErrors[0] : e.writeErrors;
+  const failedRow = (first?.index ?? e.insertedCount) + 1;
+  const out = new Error(
+    `MongoDB: ${e.insertedCount} of ${total} rows inserted before row ${failedRow} failed: ${e.message ?? String(error)}`,
+    { cause: error }
+  );
+  return Object.assign(out, { insertedIds: Object.values(e.insertedIds ?? {}).map(String) });
+}
+
 class MongoDbAdapter implements DriverAdapter {
   readonly dialect = 'mongodb';
   readonly packageName = 'mongodb';
@@ -143,7 +221,7 @@ class MongoDbAdapter implements DriverAdapter {
       intent.kind === 'select'
         ? [...(intent.columns === '*' ? [] : intent.columns), ...intent.where.map((w) => w.column)]
         : intent.kind === 'insert'
-          ? intent.assignments.map((a) => a.column)
+          ? intent.rows.flatMap((row) => row.map((a) => a.column))
           : intent.kind === 'update'
             ? [...intent.set.map((s) => s.column), ...intent.where.map((w) => w.column)]
             : intent.where.map((w) => w.column);
@@ -194,16 +272,40 @@ class MongoDbAdapter implements DriverAdapter {
         if (intent.limit !== undefined) cursor = cursor.limit(intent.limit);
         const docs = await cursor.toArray();
         // _id is a BSON ObjectId — the grid and the diff both want text.
-        return docs.map((d: Record<string, unknown>) => ({
+        const withTextId = (d: Record<string, unknown>) => ({
           ...d,
           ...(d._id !== undefined ? { _id: String(d._id) } : {}),
-        })) as T[];
+        });
+        if (intent.columns === '*') return docs.map(withTextId) as T[];
+        // A named column comes back under the name the SELECT used: Mongo
+        // answers `address.city` as `{ address: { city } }`.
+        const columns = intent.columns;
+        return docs.map((d: Record<string, unknown>) => {
+          const doc = withTextId(d);
+          return Object.fromEntries(columns.map((c) => [c, valueAt(doc, c.split('.')) ?? null]));
+        }) as T[];
       }
       case 'insert': {
-        const doc: Record<string, unknown> = {};
-        for (const a of intent.assignments) doc[a.column] = storedOf(a);
-        const res = await collection.insertOne(doc);
-        return [{ insertedId: String(res.insertedId), rowCount: 1 }] as T[];
+        const docs = intent.rows.map((row) => {
+          refuseOverlappingPaths(row.map((a) => a.column));
+          const doc: Record<string, unknown> = {};
+          for (const a of row) setPath(doc, a.column, storedOf(a));
+          return doc;
+        });
+        if (docs.length === 1) {
+          const res = await collection.insertOne(docs[0]);
+          return [{ insertedId: String(res.insertedId), rowCount: 1 }] as T[];
+        }
+        // One ordered insertMany: the rows land in order, and a failure stops
+        // at the row that failed (the error names it).
+        let res: { insertedCount: number; insertedIds?: Record<string, unknown> };
+        try {
+          res = await collection.insertMany(docs);
+        } catch (error) {
+          throw partialInsertError(error, docs.length);
+        }
+        const ids = Object.values(res.insertedIds ?? {}).map(String);
+        return [{ rowCount: res.insertedCount, insertedIds: ids }] as T[];
       }
       case 'update': {
         const set: Record<string, unknown> = {};

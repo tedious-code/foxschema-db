@@ -446,7 +446,10 @@ export class OracleProvider implements SchemaProvider {
 
     // 8. Sequences
     for (const seq of rawSeqs) {
-      (sequences[seq.SEQUENCE_NAME] ??= []).push({ name: seq.SEQUENCE_NAME, schema: owner, startValue: seq.MIN_VALUE, increment: seq.INCREMENT_BY, minValue: seq.MIN_VALUE, maxValue: seq.MAX_VALUE, cycle: seq.CYCLE_FLAG === 'Y', cache: seq.CACHE_SIZE ? Number(seq.CACHE_SIZE) : undefined });
+      // No startValue: ALL_SEQUENCES has no start column, and MIN_VALUE is not
+      // one (a descending sequence starts at MAX_VALUE). Unknown, so compare
+      // ignores it and an Oracle CREATE SEQUENCE leaves START WITH to Oracle.
+      (sequences[seq.SEQUENCE_NAME] ??= []).push({ name: seq.SEQUENCE_NAME, schema: owner, increment: seq.INCREMENT_BY, minValue: seq.MIN_VALUE, maxValue: seq.MAX_VALUE, cycle: seq.CYCLE_FLAG === 'Y', cache: seq.CACHE_SIZE ? Number(seq.CACHE_SIZE) : undefined });
     }
 
     // 9. User types (object types)

@@ -61,3 +61,25 @@ describe('Oracle columns are read exactly as declared', () => {
     expect(byName.HASH!.type).toBe('RAW(16)');
   });
 });
+
+describe('Oracle sequences have no known start', () => {
+  // ALL_SEQUENCES has no start column. Reporting MIN_VALUE as the start made a
+  // descending sequence (MINVALUE -999, starts at MAXVALUE -1) start at -999 on
+  // the target, and an Oracle-vs-PostgreSQL compare show a false START diff.
+  it('leaves start undefined instead of copying MIN_VALUE', async () => {
+    mockCatalog();
+    const base = ConnectionFactory.executeQuery as unknown as { getMockImplementation(): (...a: unknown[]) => Promise<Row[]> };
+    const inner = base.getMockImplementation();
+    vi.spyOn(ConnectionFactory, 'executeQuery').mockImplementation((async (p: string, o: unknown, sql: string, ...rest: unknown[]) => {
+      if (/FROM ALL_SEQUENCES/.test(sql)) {
+        return [{ SEQUENCE_NAME: 'DESC_SEQ', MIN_VALUE: '-999', MAX_VALUE: '-1', INCREMENT_BY: '-1', CYCLE_FLAG: 'N', CACHE_SIZE: '20' }];
+      }
+      return inner(p, o, sql, ...rest);
+    }) as never);
+    const tables = await new OracleProvider().getTables({ dialect: 'oracle' } as never, 'DEMO');
+    const seq = tables.find((t) => t.name === 'DESC_SEQ');
+    expect(seq?.objectType).toBe('SEQUENCE');
+    expect(seq?.sequence).toMatchObject({ increment: '-1', minValue: '-999', maxValue: '-1', cycle: false, cache: 20 });
+    expect(seq?.sequence?.start).toBeUndefined();
+  });
+});

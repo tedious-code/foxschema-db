@@ -181,3 +181,44 @@ describe('redis adapter · every key type through the SQL subset', () => {
     expect(await q(`SELECT id FROM users WHERE plan = 'pro' LIMIT 1 OFFSET 1`)).toEqual([{ id: '3' }]);
   });
 });
+
+describe('redis adapter · multi-row INSERT', () => {
+  it('writes one hash per row', async () => {
+    const c = new RedisClientDouble();
+    const rows = await redisAdapter.query(c as never, "INSERT INTO users (id, name) VALUES ('1', 'Ana'), (?, ?)", ['2', 'Bo']);
+    expect(rows).toEqual([{ rowCount: 2, keys: ['users:1', 'users:2'] }]);
+    expect(c.keys.get('users:1')).toMatchObject({ type: 'hash', value: { name: 'Ana' } });
+    expect(c.keys.get('users:2')).toMatchObject({ type: 'hash', value: { name: 'Bo' } });
+  });
+
+  it('writes nothing when any row cannot form a key', async () => {
+    const c = new RedisClientDouble();
+    await expect(
+      redisAdapter.query(c as never, 'INSERT INTO users (id, name) VALUES (?, ?), (?, ?)', ['1', 'Ana', '2', { x: 1 }])
+    ).rejects.toThrow(/scalar/);
+    expect(c.keys.size).toBe(0);
+  });
+
+  it('writes the rows in one MULTI … EXEC', async () => {
+    const c = new RedisClientDouble();
+    await redisAdapter.query(c as never, "INSERT INTO users (id, name) VALUES ('1', 'Ana'), ('2', 'Bo')", []);
+    expect(c.calls.filter((x) => x === 'MULTI' || x === 'EXEC' || x === 'HSET')).toEqual(['MULTI', 'HSET', 'HSET', 'EXEC']);
+  });
+
+  it('refuses two rows with the same key instead of merging them', async () => {
+    const c = new RedisClientDouble();
+    await expect(
+      redisAdapter.query(c as never, "INSERT INTO users (id, name) VALUES ('1', 'Ana'), ('1', 'Bo')", [])
+    ).rejects.toThrow(/"users:1".*twice/);
+    expect(c.keys.size).toBe(0);
+  });
+
+  it('writes nothing when one row’s key holds another type', async () => {
+    const c = new RedisClientDouble().set('users:2', { type: 'string', value: 'x' });
+    await expect(
+      redisAdapter.query(c as never, "INSERT INTO users (id, name) VALUES ('1', 'Ana'), ('2', 'Bo')", [])
+    ).rejects.toThrow(/"users:2" is a string/);
+    expect(c.keys.has('users:1')).toBe(false);
+  });
+});
+
