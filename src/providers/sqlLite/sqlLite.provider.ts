@@ -21,6 +21,45 @@ interface SqliteIdxRaw { seq: number; name: string; unique: number; origin: stri
 interface SqliteIdxColRaw { seqno: number; cid: number; name: string; }
 interface SqliteFkRaw { id: number; seq: number; table: string; from: string; to: string | null; }
 
+/** A default SQLite accepts without parentheses: a literal or a CURRENT_* keyword. */
+function isBareDefault(text: string): boolean {
+  if (/^(?:null|true|false|current_time|current_date|current_timestamp)$/i.test(text)) return true;
+  if (/^[+\-.\deE]+$/.test(text) && Number.isFinite(Number(text))) return true;
+  if (/^0x[0-9a-f]+$/i.test(text)) return true;
+  if (/^x'[0-9a-f]*'$/i.test(text)) return true;
+  // A string literal: quoted, and no lone quote inside once '' pairs are gone.
+  return text.length >= 2 && text.startsWith("'") && text.endsWith("'") && !text.slice(1, -1).replaceAll("''", '').includes("'");
+}
+
+/**
+ * `PRAGMA table_info.dflt_value` as it can be written back after `DEFAULT`.
+ *
+ * SQLite keeps the expression's text without the parentheses the column was
+ * declared with: `DEFAULT (datetime('now'))` reads back as `datetime('now')`,
+ * and `DEFAULT datetime('now')` is a syntax error. Anything that is not a
+ * literal gets its parentheses back.
+ */
+function renderableDefault(raw: string | null): string | undefined {
+  if (raw == null) return undefined;
+  const text = raw.trim();
+  return isBareDefault(text) ? text : `(${text})`;
+}
+
+/**
+ * The index list with its UNIQUE-constraint entries in declaration order.
+ *
+ * `PRAGMA index_list` lists the newest index first, but SQLite numbers
+ * `sqlite_autoindex_<table>_<n>` in the order the constraints appear in
+ * CREATE TABLE. The generator declares them in the order they are read, so
+ * reading them backwards swapped the names on the migrated table and the next
+ * compare reported both as changed. Other indexes keep their places.
+ */
+function inConstraintOrder(list: SqliteIdxRaw[]): SqliteIdxRaw[] {
+  const ordinal = (ix: SqliteIdxRaw) => Number(/_(\d+)$/.exec(ix.name)?.[1] ?? 0);
+  const constraints = list.filter((ix) => ix.origin === 'u').sort((a, b) => ordinal(a) - ordinal(b));
+  return list.map((ix) => (ix.origin === 'u' ? constraints.shift()! : ix));
+}
+
 export class SqliteProvider implements SchemaProvider {
   readonly provider = 'sqlite';
 
@@ -117,7 +156,7 @@ export class SqliteProvider implements SchemaProvider {
           name: col.name,
           type: col.type || 'TEXT',
           nullable: col.notnull === 0 && col.pk === 0,
-          defaultValue: col.dflt_value ?? undefined,
+          defaultValue: renderableDefault(col.dflt_value),
           identity: col.type?.toUpperCase() === 'INTEGER' && pkCols.length === 1 && col.pk === 1,
         };
         colMap[col.name] = mapped;
@@ -138,11 +177,16 @@ export class SqliteProvider implements SchemaProvider {
         referencedColumn: fk.to,
       })).map((g) => g.fk);
 
-      const idxCandidates = rawIdxList.filter((ix) => ix.origin !== 'pk');
+      const idxCandidates = inConstraintOrder(rawIdxList.filter((ix) => ix.origin !== 'pk'));
       const tableIdxs = await mapPool(idxCandidates, PRAGMA_CONCURRENCY, async (ix) => {
         const rawIdxCols = await exec<SqliteIdxColRaw>(`PRAGMA index_info(${qIdent(ix.name)})`);
         const ixCols = rawIdxCols.sort((a, b) => a.seqno - b.seqno).map((c) => c.name);
-        return { name: ix.name, uniqueRule: ix.unique ? 'U' : 'D', columns: ixCols } satisfies DbIndex;
+        // origin 'u': the internal index behind a UNIQUE constraint
+        // (`sqlite_autoindex_<table>_<n>`). It is the constraint, not an index
+        // anyone created — CREATE INDEX refuses its reserved name — so it is
+        // flagged and the generator declares it in CREATE TABLE instead.
+        const constraint = ix.origin === 'u' || undefined;
+        return { name: ix.name, uniqueRule: ix.unique ? 'U' : 'D', columns: ixCols, constraint } satisfies DbIndex;
       });
 
       return { name: t.name, colMap, colList, pkCols, fkList, tableIdxs };

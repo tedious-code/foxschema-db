@@ -3,6 +3,7 @@ import { BoundedPoolCache, disposePoolEndOrClose } from '../../cores/pool-cache.
 import { guardClientErrors, guardPoolErrors } from '../../cores/pool-error-guard.js';
 import { connectTimeoutMs } from '../../cores/timeouts.js';
 import { requireDriver } from '../../cores/driver-loader.js';
+import { AffectedRowsLog } from '../../cores/affected-rows.js';
 
 /** OK-packet server status bits (MySQL `SERVER_STATUS_*`). */
 const SERVER_STATUS_IN_TRANS = 1;
@@ -59,7 +60,7 @@ function sessionOf(connection: any): SessionFlags {
 }
 
 /** The OK-packet header mysql2 returned, if any — the last one for a CALL. */
-function okHeader(rows: unknown): { serverStatus?: number } | undefined {
+function okHeader(rows: unknown): { serverStatus?: number; affectedRows?: number } | undefined {
   const last = Array.isArray(rows) ? rows[rows.length - 1] : rows;
   if (last && typeof last === 'object' && !Array.isArray(last) && typeof (last as any).serverStatus === 'number') {
     return last as { serverStatus: number };
@@ -78,6 +79,7 @@ class MysqlAdapter implements DriverAdapter {
 
   private pools = new BoundedPoolCache<any>(disposePoolEndOrClose);
   private driver: any;
+  private affected = new AffectedRowsLog();
 
   private load(): any {
     if (this.driver) return this.driver;
@@ -98,6 +100,11 @@ class MysqlAdapter implements DriverAdapter {
         }
       : undefined;
 
+    // `dateStrings`: DATE, DATETIME and TIMESTAMP come back as the server's
+    // text (`2024-01-15`, `2024-01-15 10:20:30.123456`). mysql2's default builds
+    // a JS Date in the API server's local time, which the editor serialised in
+    // UTC — `2024-01-15` read as `2024-01-15T07:00:00.000Z` on a UTC-7 server —
+    // and a grid Save or data migrate could not write that back.
     // Dedicated connection for transactions (migrations) so BEGIN/COMMIT isn't
     // interleaved with other pooled work; pooled connections for reads.
     if (!pooled) {
@@ -106,6 +113,7 @@ class MysqlAdapter implements DriverAdapter {
         ssl,
         connectTimeout: connectTimeoutMs(options, 10_000),
         multipleStatements: false,
+        dateStrings: true,
       });
       // Tag so release() knows to fully close it instead of returning to a pool.
       conn.__dedicated = true;
@@ -126,6 +134,7 @@ class MysqlAdapter implements DriverAdapter {
           connectTimeout: connectTimeoutMs(options, 10_000),
           waitForConnections: true,
           multipleStatements: false,
+          dateStrings: true,
         }),
         'mysql'
       )
@@ -161,6 +170,7 @@ class MysqlAdapter implements DriverAdapter {
   private observe(connection: any, sql: string, rows: unknown): void {
     const s = sessionOf(connection);
     const header = okHeader(rows);
+    this.affected.record(connection, header?.affectedRows);
     if (header) {
       s.status = header.serverStatus;
       if ((header.serverStatus! & SERVER_STATUS_IN_TRANS) === 0) s.adapterTx = false;
@@ -180,6 +190,11 @@ class MysqlAdapter implements DriverAdapter {
     if (s.status === undefined) return 'unknown';
     if ((s.status & SERVER_STATUS_IN_TRANS) !== 0) return 'open';
     return (s.status & SERVER_STATUS_AUTOCOMMIT) !== 0 ? 'idle' : 'unknown';
+  }
+
+  /** mysql2's `affectedRows` from the last statement's OK packet (cores/affected-rows.ts). */
+  affectedRows(connection: any): number | undefined {
+    return this.affected.read(connection);
   }
 
   async query<T = Record<string, unknown>>(connection: any, sql: string, params: readonly unknown[]): Promise<T[]> {

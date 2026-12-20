@@ -24,13 +24,13 @@ import {
 
 // ALL_* catalog raw shapes (Oracle folds unquoted identifiers to UPPER)
 interface OraTableRaw { TABLE_NAME: string; TABLESPACE_NAME: string | null; }
-interface OraColumnRaw { TABLE_NAME: string; COLUMN_NAME: string; COLUMN_ID: number; DATA_TYPE: string; DATA_LENGTH: number; DATA_PRECISION: number | null; DATA_SCALE: number | null; NULLABLE: string; DATA_DEFAULT: string | null; IDENTITY_COLUMN: string; COLLATION: string | null; }
+interface OraColumnRaw { TABLE_NAME: string; COLUMN_NAME: string; COLUMN_ID: number; DATA_TYPE: string; DATA_LENGTH: number; DATA_PRECISION: number | null; DATA_SCALE: number | null; NULLABLE: string; DATA_DEFAULT: string | null; IDENTITY_COLUMN: string; COLLATION: string | null; CHAR_LENGTH?: number | null; CHAR_USED?: string | null; DEFAULT_ON_NULL?: string | null; GENERATION_TYPE?: string | null; }
 interface OraConstraintRaw { CONSTRAINT_NAME: string; CONSTRAINT_TYPE: string; TABLE_NAME: string; R_CONSTRAINT_NAME: string | null; R_OWNER: string | null; }
 interface OraConsColRaw { CONSTRAINT_NAME: string; TABLE_NAME: string; COLUMN_NAME: string; POSITION: number; }
 interface OraIndexRaw { INDEX_NAME: string; TABLE_NAME: string; UNIQUENESS: string; }
 interface OraIndColRaw { INDEX_NAME: string; TABLE_NAME: string; COLUMN_NAME: string; COLUMN_POSITION: number; }
 interface OraViewRaw { VIEW_NAME: string; TEXT: string; }
-interface OraViewColRaw { TABLE_NAME: string; COLUMN_NAME: string; COLUMN_ID: number; DATA_TYPE: string; DATA_LENGTH: number; DATA_PRECISION: number | null; DATA_SCALE: number | null; NULLABLE: string; COLLATION?: string | null; }
+interface OraViewColRaw { TABLE_NAME: string; COLUMN_NAME: string; COLUMN_ID: number; DATA_TYPE: string; DATA_LENGTH: number; DATA_PRECISION: number | null; DATA_SCALE: number | null; NULLABLE: string; COLLATION?: string | null; CHAR_LENGTH?: number | null; CHAR_USED?: string | null; }
 interface OraTriggerRaw { TRIGGER_NAME: string; TABLE_NAME: string; TRIGGER_TYPE: string; TRIGGERING_EVENT: string; TRIGGER_BODY: string; }
 interface OraSourceRaw { NAME: string; TYPE: string; TEXT: string; LINE: number; }
 interface OraArgRaw { OBJECT_NAME: string; ARGUMENT_NAME: string | null; SEQUENCE: number; DATA_TYPE: string; IN_OUT: string; OBJECT_ID: number; }
@@ -39,8 +39,29 @@ interface OraTypeRaw { TYPE_NAME: string; TYPECODE: string; }
 interface OraTypeAttrRaw { TYPE_NAME: string; ATTR_NAME: string; ATTR_TYPE_NAME: string; ATTR_NO: number; }
 interface OraSchemaRaw { USERNAME: string; }
 
-function fmtOraType(dataType: string, dataLength: number, precision: number | null, scale: number | null): string {
+/**
+ * The column's type as it is declared. `col` carries CHAR_LENGTH / CHAR_USED
+ * when the catalog query read them (tables and views both do).
+ *
+ * DATA_LENGTH is always in bytes, so it is right only for byte-semantics
+ * strings and RAW. A `VARCHAR2(50 CHAR)` has DATA_LENGTH 200 in AL32UTF8 and
+ * an `NVARCHAR2(20)` has 40 in AL16UTF16 — emitting those numbers turned the
+ * first into a 200-byte column and doubled the second. CHAR semantics are
+ * written out (`50 CHAR`) because a bare length means whatever
+ * NLS_LENGTH_SEMANTICS the target session has; national types are always
+ * counted in characters, so their length is CHAR_LENGTH with no suffix.
+ */
+function fmtOraType(
+  dataType: string,
+  dataLength: number,
+  precision: number | null,
+  scale: number | null,
+  chars: { CHAR_LENGTH?: number | null; CHAR_USED?: string | null } = {}
+): string {
   const t = dataType.toUpperCase();
+  const charLength = chars.CHAR_LENGTH ? Number(chars.CHAR_LENGTH) : 0;
+  if ((t === 'NVARCHAR2' || t === 'NCHAR') && charLength > 0) return `${t}(${charLength})`;
+  if ((t === 'VARCHAR2' || t === 'CHAR') && chars.CHAR_USED === 'C' && charLength > 0) return `${t}(${charLength} CHAR)`;
   if (['VARCHAR2', 'NVARCHAR2', 'CHAR', 'NCHAR', 'RAW'].includes(t)) return `${t}(${dataLength})`;
   if (['NUMBER', 'FLOAT'].includes(t)) {
     if (precision != null && scale != null) return `${t}(${precision},${scale})`;
@@ -138,12 +159,19 @@ export class OracleProvider implements SchemaProvider {
         [owner]
       ),
       exec<OraColumnRaw>(
-        `SELECT TABLE_NAME, COLUMN_NAME, COLUMN_ID, DATA_TYPE, DATA_LENGTH, DATA_PRECISION, DATA_SCALE, NULLABLE, DATA_DEFAULT, IDENTITY_COLUMN, COLLATION
-         FROM ALL_TAB_COLUMNS WHERE OWNER = :1 ORDER BY TABLE_NAME, COLUMN_ID`,
+        // ALL_TAB_IDENTITY_COLS.GENERATION_TYPE is ALWAYS or BY DEFAULT;
+        // DEFAULT_ON_NULL marks BY DEFAULT ON NULL. Both are 12c+, like
+        // IDENTITY_COLUMN, which this query already needed.
+        `SELECT c.TABLE_NAME, c.COLUMN_NAME, c.COLUMN_ID, c.DATA_TYPE, c.DATA_LENGTH, c.DATA_PRECISION, c.DATA_SCALE, c.NULLABLE, c.DATA_DEFAULT,
+                c.IDENTITY_COLUMN, c.COLLATION, c.CHAR_LENGTH, c.CHAR_USED, c.DEFAULT_ON_NULL, i.GENERATION_TYPE
+         FROM ALL_TAB_COLUMNS c
+         LEFT JOIN ALL_TAB_IDENTITY_COLS i ON i.OWNER = c.OWNER AND i.TABLE_NAME = c.TABLE_NAME AND i.COLUMN_NAME = c.COLUMN_NAME
+         WHERE c.OWNER = :1 ORDER BY c.TABLE_NAME, c.COLUMN_ID`,
         [owner]
       ),
       exec<OraViewColRaw>(
-        `SELECT c.TABLE_NAME, c.COLUMN_NAME, c.COLUMN_ID, c.DATA_TYPE, c.DATA_LENGTH, c.DATA_PRECISION, c.DATA_SCALE, c.NULLABLE, c.COLLATION
+        `SELECT c.TABLE_NAME, c.COLUMN_NAME, c.COLUMN_ID, c.DATA_TYPE, c.DATA_LENGTH, c.DATA_PRECISION, c.DATA_SCALE, c.NULLABLE, c.COLLATION,
+                c.CHAR_LENGTH, c.CHAR_USED
          FROM ALL_TAB_COLUMNS c JOIN ALL_VIEWS v ON v.VIEW_NAME = c.TABLE_NAME AND v.OWNER = c.OWNER
          WHERE c.OWNER = :1 ORDER BY c.TABLE_NAME, c.COLUMN_ID`,
         [owner]
@@ -267,17 +295,25 @@ export class OracleProvider implements SchemaProvider {
       // drop the internal default so the generator emits
       // `GENERATED ... AS IDENTITY` (via identityClause), not a nextval default.
       const isIdentity = (col as OraColumnRaw).IDENTITY_COLUMN === 'YES';
+      // BY DEFAULT used to be read as ALWAYS, which then refuses every INSERT
+      // that supplies the id (ORA-32795). ALWAYS when the generation is unknown.
+      const generation = (col as OraColumnRaw).GENERATION_TYPE?.trim().toUpperCase();
+      const identityGeneration = !isIdentity
+        ? undefined
+        : generation === 'BY DEFAULT'
+          ? ((col as OraColumnRaw).DEFAULT_ON_NULL === 'YES' ? 'BY DEFAULT ON NULL' : 'BY DEFAULT')
+          : 'ALWAYS';
       // COLLATION is 'USING_NLS_COMP' when no explicit column-level collation was set
       // (the vast majority of columns) — that's Oracle's "use session/db defaults"
       // placeholder, not a real named collation, so treat it the same as absent.
       const collation = col.COLLATION && col.COLLATION !== 'USING_NLS_COMP' ? col.COLLATION : undefined;
       return {
         name: col.COLUMN_NAME,
-        type: fmtOraType(col.DATA_TYPE, col.DATA_LENGTH, col.DATA_PRECISION, col.DATA_SCALE),
+        type: fmtOraType(col.DATA_TYPE, col.DATA_LENGTH, col.DATA_PRECISION, col.DATA_SCALE, col),
         nullable: col.NULLABLE === 'Y',
         defaultValue: isIdentity ? undefined : ((col as OraColumnRaw).DATA_DEFAULT?.trim() ?? undefined),
         identity: isIdentity || undefined,
-        identityGeneration: isIdentity ? 'ALWAYS' : undefined,
+        identityGeneration,
         collation,
       };
     };

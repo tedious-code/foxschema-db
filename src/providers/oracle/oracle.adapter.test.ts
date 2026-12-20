@@ -32,7 +32,7 @@ describe('oracle adapter · commit behaviour', () => {
   it('commits a statement run outside a transaction — release would roll it back', async () => {
     const { handle, execute } = fakeConnection();
     await oracleAdapter.query(handle as any, 'INSERT INTO t (a) VALUES (:1)', [1]);
-    expect(optionsOfCall(execute, 0)).toEqual({ outFormat: OUT_FORMAT_OBJECT, autoCommit: true });
+    expect(optionsOfCall(execute, 0)).toMatchObject({ outFormat: OUT_FORMAT_OBJECT, autoCommit: true });
   });
 
   it('does not commit inside a transaction the caller opened, so commit/rollback still decide', async () => {
@@ -111,9 +111,66 @@ describe('oracle adapter · dedicated connection', () => {
   });
 
   it('opens with a connect timeout, like the pool', async () => {
-    const getConnection = vi.fn(async () => ({ close: vi.fn() }));
+    const getConnection = vi.fn(async () => ({ execute: vi.fn(async () => ({})), close: vi.fn() }));
     (oracleAdapter as any).driver = { OUT_FORMAT_OBJECT: 4002, CLOB: 2017, getConnection };
     await oracleAdapter.acquire('h:1521/FREEPDB1', { username: 'u', password: 'p', timeout: { connectMs: 7_000 } } as any, false);
     expect(getConnection).toHaveBeenCalledWith(expect.objectContaining({ connectTimeout: 7 }));
   });
+});
+
+/**
+ * 2026-12-07: Oracle DATE and TIMESTAMP showed seven hours late. Thin mode
+ * builds a JS Date in the API server's local time and the editor serialised it
+ * in UTC (`2024-01-15 00:00:00` as `2024-01-15T07:00:00.000Z`); a grid Save or
+ * data migrate then bound that text, which the session's `DD-MON-RR` format
+ * cannot read. Zoneless values are read as their wall-clock text; Fox's own
+ * writes give the format explicitly (rowDml), not the session.
+ */
+describe('oracle adapter · dates and times', () => {
+  const DB_TYPE_DATE = { name: 'DATE' };
+  const DB_TYPE_TIMESTAMP = { name: 'TIMESTAMP' };
+  const DB_TYPE_TIMESTAMP_TZ = { name: 'TIMESTAMP WITH TIME ZONE' };
+  const DB_TYPE_TIMESTAMP_LTZ = { name: 'TIMESTAMP WITH LOCAL TIME ZONE' };
+  const driverConsts = { OUT_FORMAT_OBJECT: 4002, CLOB: 2017, DB_TYPE_DATE, DB_TYPE_TIMESTAMP, DB_TYPE_TIMESTAMP_TZ, DB_TYPE_TIMESTAMP_LTZ };
+
+  afterEach(() => {
+    (oracleAdapter as any).driver = undefined;
+    vi.restoreAllMocks();
+  });
+
+  it('reads DATE and TIMESTAMP as wall-clock text; zoned timestamps stay instants', async () => {
+    (oracleAdapter as any).driver = driverConsts;
+    const execute = vi.fn(async (_sql: string, _params: unknown[], _opts: any) => ({ rows: [] }));
+    await oracleAdapter.query({ _type: 'tx', conn: { execute } } as any, 'SELECT d FROM t', []);
+    const handler = execute.mock.calls[0]![2].fetchTypeHandler as (m: { dbType: unknown }) => any;
+    // Thin mode decodes a DATE into local-time fields; these are what was stored.
+    expect(handler({ dbType: DB_TYPE_DATE }).converter(new Date(2024, 0, 15, 0, 0, 0))).toBe('2024-01-15 00:00:00');
+    expect(handler({ dbType: DB_TYPE_DATE }).converter(new Date(2024, 0, 15, 10, 20, 30))).toBe('2024-01-15 10:20:30');
+    expect(handler({ dbType: DB_TYPE_TIMESTAMP }).converter(new Date(2024, 0, 15, 10, 20, 30, 123))).toBe('2024-01-15 10:20:30.123');
+    expect(handler({ dbType: DB_TYPE_DATE }).converter(null)).toBeNull();
+    expect(handler({ dbType: DB_TYPE_TIMESTAMP_TZ })).toBeUndefined();
+    expect(handler({ dbType: DB_TYPE_TIMESTAMP_LTZ })).toBeUndefined();
+  });
+
+  // Second pass: a session-wide NLS_DATE_FORMAT broke the user's own
+  // `WHERE d > '01-JAN-24'` (ORA-01858). Sessions keep Oracle's defaults.
+  it('leaves the session date format alone, on dedicated and pooled connections', async () => {
+    const dedicated = { execute: vi.fn(async () => ({})), close: vi.fn(async () => undefined) };
+    let poolConfig: any;
+    const pooledConn = { execute: vi.fn(async () => ({})), close: vi.fn(async () => undefined) };
+    (oracleAdapter as any).driver = {
+      ...driverConsts,
+      getConnection: vi.fn(async () => dedicated),
+      createPool: vi.fn(async (config: any) => {
+        poolConfig = config;
+        return { getConnection: async () => pooledConn, close: async () => undefined };
+      }),
+    };
+    await oracleAdapter.acquire('h:1521/svc', { username: 'u', password: 'p' }, false);
+    expect(dedicated.execute).not.toHaveBeenCalled();
+    await oracleAdapter.acquire(`h:1521/svc_${Date.now()}`, { username: 'u', password: 'p' }, true);
+    expect(poolConfig.sessionCallback).toBeUndefined();
+    expect(pooledConn.execute).not.toHaveBeenCalled();
+  });
+
 });

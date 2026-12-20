@@ -372,3 +372,80 @@ describe('MssqlAdapter dedicated handle on mssql 12.8.3', () => {
     await a.release(handle);
   });
 });
+
+/**
+ * Second pass (2026-12): PostgreSQL, MySQL and Oracle return zoneless dates as
+ * text; SQL Server still sent Date objects, serialised `2024-03-05T00:00:00.000Z`.
+ * mssql reads them in UTC (useUTC), so the UTC fields are the stored value;
+ * tedious keeps datetime2 / time digits past the millisecond on
+ * `nanosecondsDelta`. datetimeoffset is an instant and stays a Date.
+ */
+describe('MssqlAdapter zoneless dates and times as text', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  const t = (declaration: string) => ({ declaration });
+  const withNs = (iso: string, ns: number) => Object.assign(new Date(iso), { nanosecondsDelta: ns });
+  const meta = [
+    { name: 'd', type: t('date') },
+    { name: 'dt2', type: t('datetime2'), scale: 7 },
+    { name: 'dt2s', type: t('datetime2'), scale: 2 },
+    { name: 'dt2z', type: t('datetime2'), scale: 0 },
+    { name: 'dt', type: t('datetime') },
+    { name: 'sdt', type: t('smalldatetime') },
+    { name: 'tm', type: t('time'), scale: 7 },
+    { name: 'dto', type: t('datetimeoffset'), scale: 7 },
+    { name: 'n', type: t('int') },
+  ];
+  const values = () => [
+    new Date('2024-03-05T00:00:00.000Z'),
+    withNs('2024-03-05T10:11:12.123Z', 0.0004567),
+    withNs('2024-03-05T10:11:12.120Z', 0),
+    withNs('2024-03-05T10:11:12.000Z', 0),
+    new Date('2024-03-05T10:11:12.123Z'),
+    new Date('2024-03-05T10:11:00.000Z'),
+    withNs('1970-01-01T10:11:12.500Z', 0),
+    new Date('2024-03-05T04:41:12.123Z'),
+    7,
+  ];
+  const expected = [
+    '2024-03-05',
+    '2024-03-05 10:11:12.1234567',
+    '2024-03-05 10:11:12.12',
+    '2024-03-05 10:11:12',
+    '2024-03-05 10:11:12.123',
+    '2024-03-05 10:11:00',
+    '10:11:12.5000000',
+  ];
+
+  function stub(result: () => unknown) {
+    class Request {
+      arrayRowMode = false;
+      input() {}
+      query = vi.fn(async () => result());
+      batch = vi.fn(async () => result());
+    }
+    vi.spyOn(sqlServerAdapter as never as { load: () => unknown }, 'load').mockReturnValue({ Request });
+  }
+
+  it('name-keyed rows', async () => {
+    stub(() => {
+      const v = values();
+      const row = Object.fromEntries(meta.map((m, i) => [m.name, v[i]]));
+      const recordset = Object.assign([row], { columns: Object.fromEntries(meta.map((m, i) => [m.name, { ...m, index: i }])) });
+      return { recordset, rowsAffected: [1] };
+    });
+    const [row] = (await sqlServerAdapter.query({ _type: 'pool', pool: {} } as never, 'SELECT …', [])) as Record<string, unknown>[];
+    expect(meta.slice(0, 7).map((m) => row![m.name])).toEqual(expected);
+    expect(row!.dto).toBeInstanceOf(Date);
+    expect(row!.n).toBe(7);
+  });
+
+  it('positional rows', async () => {
+    stub(() => ({ recordset: [values()], columns: [meta], rowsAffected: [1] }));
+    const result = await sqlServerAdapter.queryPositional({ _type: 'pool', pool: {} } as never, 'SELECT …', []);
+    expect(result.rows[0]!.slice(0, 7)).toEqual(expected);
+    expect(result.rows[0]![7]).toBeInstanceOf(Date);
+  });
+});

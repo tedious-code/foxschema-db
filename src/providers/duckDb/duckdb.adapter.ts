@@ -1,3 +1,4 @@
+import { mkdirSync } from 'node:fs';
 import { resolve, sep } from 'node:path';
 import { type ConnectionOptions, type DriverAdapter } from '@foxschema/sql';
 import { requireDriver } from '../../cores/driver-loader.js';
@@ -7,10 +8,35 @@ import { assertSafeEmbeddedDatabasePath } from '../../cores/embedded-db-guard.js
  * The one folder DuckDB SQL may write to or read from: where the Backup panel
  * exports to. `FOX_DUCKDB_BACKUP_DIR`, or `./backups` (the panel's default
  * folder) resolved against the server's working directory. Read when a
- * connection opens. Nothing creates it; a backup needs it to exist.
+ * connection opens. Created when a backup runs (`ensureBackupDir`).
  */
 export function duckDbBackupDir(): string {
   return resolve(process.env.FOX_DUCKDB_BACKUP_DIR || 'backups');
+}
+
+/** The statement the Backup panel runs: `EXPORT DATABASE '<folder>/<name>' …`. */
+const EXPORT_DATABASE = /^\s*EXPORT\s+DATABASE\b/i;
+
+/**
+ * Create the backups folder before an EXPORT DATABASE writes into it.
+ *
+ * DuckDB creates the export's own folder but not its parent, so on a default
+ * install — where nothing had made `./backups` — every backup failed with
+ * "Failed to create directory". Only this one configured folder is created,
+ * never a path taken from the SQL, and DuckDB's allowed_directories still
+ * decides where the export may go.
+ */
+function ensureBackupDir(dir: string): void {
+  try {
+    // eslint-disable-next-line security/detect-non-literal-fs-filename -- the operator's FOX_DUCKDB_BACKUP_DIR (or ./backups), never a path from SQL
+    mkdirSync(dir, { recursive: true });
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new Error(
+      `The DuckDB backups folder ${dir} does not exist and could not be created (${reason}). ` +
+        'Create it on the server, or set FOX_DUCKDB_BACKUP_DIR to a folder the server can write, and restart it.'
+    );
+  }
 }
 
 function sqlLiteral(text: string): string {
@@ -20,6 +46,8 @@ function sqlLiteral(text: string): string {
 interface DuckHandle {
   instance: any;
   conn: any;
+  /** The backups folder the instance was opened with (its allowed_directories). */
+  backupDir: string;
   /** A connection of its own on the shared instance, closed on release. */
   dedicated?: boolean;
 }
@@ -54,7 +82,7 @@ class DuckDbAdapter implements DriverAdapter {
     // caller into it. A second connection on the same instance has its own
     // transaction, and the instance-wide settings (the external-access lock
     // below) apply to it as they do to the first.
-    return { instance: shared.instance, conn: await shared.instance.connect(), dedicated: true };
+    return { instance: shared.instance, conn: await shared.instance.connect(), backupDir: shared.backupDir, dedicated: true };
   }
 
   private async sharedHandle(connectionString: string, _options: ConnectionOptions): Promise<DuckHandle> {
@@ -65,6 +93,7 @@ class DuckDbAdapter implements DriverAdapter {
       pending = (async () => {
         const instance = await DuckDBInstance.create(connectionString);
         const conn = await instance.connect();
+        const backupDir = duckDbBackupDir();
         // Disable host filesystem / external file-reader access (`read_text`,
         // `read_csv`, `ATTACH`, `COPY ... TO/FROM`, extension installs) at the
         // DuckDB engine layer and lock configuration so user SQL cannot re-enable
@@ -74,10 +103,10 @@ class DuckDbAdapter implements DriverAdapter {
         // EXPORT DATABASE can write there. DuckDB refuses `..` escapes and
         // siblings that only share a name prefix, and the lock below stops SQL
         // widening the list.
-        await conn.run(`SET allowed_directories = [${sqlLiteral(duckDbBackupDir() + sep)}]`);
+        await conn.run(`SET allowed_directories = [${sqlLiteral(backupDir + sep)}]`);
         await conn.run('SET enable_external_access = false');
         await conn.run('SET lock_configuration = true');
-        return { instance, conn };
+        return { instance, conn, backupDir };
       })();
       this.handles.set(connectionString, pending);
       pending.catch(() => {
@@ -98,6 +127,7 @@ class DuckDbAdapter implements DriverAdapter {
   }
 
   async query<T = Record<string, unknown>>(handle: DuckHandle, sql: string, params: readonly unknown[]): Promise<T[]> {
+    if (EXPORT_DATABASE.test(sql)) ensureBackupDir(handle.backupDir);
     const reader = params.length
       ? await handle.conn.runAndReadAll(sql, params as unknown[])
       : await handle.conn.runAndReadAll(sql);
