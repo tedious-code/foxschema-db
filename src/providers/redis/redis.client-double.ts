@@ -80,6 +80,28 @@ export class RedisClientDouble {
     return Object.keys(fields).length;
   }
 
+  /**
+   * MULTI … EXEC as node-redis chains it. Commands queue and run together at
+   * EXEC; as on Redis, one failing command does not undo the others.
+   */
+  multi() {
+    this.log('MULTI');
+    const queued: Array<() => Promise<unknown>> = [];
+    const tx = {
+      hSet: (key: string, fields: Record<string, string>) => {
+        queued.push(() => this.hSet(key, fields));
+        return tx;
+      },
+      exec: async () => {
+        const replies: unknown[] = [];
+        for (const run of queued) replies.push(await run().catch((e: unknown) => e));
+        this.log('EXEC');
+        return replies;
+      },
+    };
+    return tx;
+  }
+
   async del(key: string): Promise<number> {
     this.log('DEL');
     return this.keys.delete(key) ? 1 : 0;

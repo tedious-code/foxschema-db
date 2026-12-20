@@ -179,18 +179,50 @@ class RedisAdapter implements DriverAdapter {
       }
       case 'insert': {
         await this.refuseCollectionWrite(client, intent.table);
-        const doc: Record<string, string> = {};
-        let id: unknown;
-        for (const a of intent.assignments) {
-          const value = subsetValue(a.value, params);
-          if (a.column === 'id') id = value;
-          else doc[a.column] = value === null || value === undefined ? '' : String(value);
+        // Every row is resolved before any is written, so a bad value in the
+        // last row of `VALUES (…), (…)` leaves no earlier row half-applied.
+        const writes = intent.rows.map((assignments) => {
+          const doc: Record<string, string> = {};
+          let id: unknown;
+          for (const a of assignments) {
+            const value = subsetValue(a.value, params);
+            if (a.column === 'id') id = value;
+            else doc[a.column] = value === null || value === undefined ? '' : String(value);
+          }
+          if (id === undefined) throw new Error('Redis: INSERT needs an `id` column to form the key.');
+          const key = this.keyFor(intent.table, id);
+          return { key, doc: Object.keys(doc).length > 0 ? doc : { id: String(id) } };
+        });
+        if (writes.length === 1) {
+          await client.hSet(writes[0]!.key, writes[0]!.doc);
+          return [{ rowCount: 1, key: writes[0]!.key }] as T[];
         }
-        if (id === undefined) throw new Error('Redis: INSERT needs an `id` column to form the key.');
-        const key = this.keyFor(intent.table, id);
-        if (Object.keys(doc).length > 0) await client.hSet(key, doc);
-        else await client.hSet(key, { id: String(id) });
-        return [{ rowCount: 1, key }] as T[];
+        // Two rows with one id would merge into one hash and report two.
+        const seen = new Set<string>();
+        for (const w of writes) {
+          if (seen.has(w.key)) throw new Error(`Redis: INSERT writes "${w.key}" twice; each row needs its own id.`);
+          seen.add(w.key);
+        }
+        // MULTI cannot roll back a command that fails inside EXEC, so a key
+        // of another type (WRONGTYPE) is refused before anything is queued.
+        // Then the rows land together, with no other client's command between.
+        const types = await Promise.all(writes.map((w) => client.type(w.key)));
+        for (const [i, type] of types.entries()) {
+          if (type !== 'hash' && type !== 'none') {
+            const what = type === JSON_TYPE ? 'JSON document' : type;
+            throw new Error(`Redis: "${writes[i]!.key}" is a ${what}; INSERT writes hash keys only.`);
+          }
+        }
+        const tx = client.multi();
+        for (const w of writes) tx.hSet(w.key, w.doc);
+        const replies: unknown[] = await tx.exec();
+        const failed = replies.findIndex((r) => r instanceof Error);
+        if (failed >= 0) {
+          throw new Error(
+            `Redis: ${writes.length - 1} of ${writes.length} rows written; row ${failed + 1} failed: ${(replies[failed] as Error).message}`
+          );
+        }
+        return [{ rowCount: writes.length, keys: writes.map((w) => w.key) }] as T[];
       }
       case 'update': {
         const id = idFrom(intent.where);

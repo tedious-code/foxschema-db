@@ -223,3 +223,83 @@ describe('mongodb adapter · no operator reaches the driver', () => {
     expect(calls).toEqual(['deleteMany', 'updateMany', 'insertOne']);
   });
 });
+
+describe('mongodb adapter · writes', () => {
+  function fakeCollection(docs: Record<string, unknown>[] = []) {
+    const collection = {
+      insertOne: vi.fn(async (doc: Record<string, unknown>) => (docs.push(doc), { insertedId: `id${docs.length}` })),
+      insertMany: vi.fn(async (many: Record<string, unknown>[]) => {
+        docs.push(...many);
+        return { insertedCount: many.length, insertedIds: Object.fromEntries(many.map((_, i) => [i, `m${i}`])) };
+      }),
+      updateMany: vi.fn(async () => ({ modifiedCount: 1, matchedCount: 1 })),
+      find: vi.fn(() => {
+        const cursor = { skip: () => cursor, limit: () => cursor, toArray: async () => docs };
+        return cursor;
+      }),
+    };
+    const connection = { database: 'app', client: { db: () => ({ collection: () => collection }) } };
+    return { connection, collection, docs };
+  }
+
+  it('inserts every row of a multi-row INSERT in one insertMany', async () => {
+    const { connection, collection, docs } = fakeCollection();
+    const rows = await mongoDbAdapter.query(connection, "INSERT INTO people (name, age) VALUES ('Ana', 30), (?, ?)", ['Bo', 41]);
+    expect(collection.insertMany).toHaveBeenCalledTimes(1);
+    expect(docs).toEqual([
+      { name: 'Ana', age: 30 },
+      { name: 'Bo', age: 41 },
+    ]);
+    expect(rows).toEqual([{ rowCount: 2, insertedIds: ['m0', 'm1'] }]);
+  });
+
+  it('stores a dotted field as a nested path, the way UPDATE, SELECT and WHERE address it', async () => {
+    const { connection, docs } = fakeCollection();
+    await mongoDbAdapter.query(connection, "INSERT INTO people (name, address.city, address.zip) VALUES ('Ana', 'Oslo', '0150')", []);
+    expect(docs).toEqual([{ name: 'Ana', address: { city: 'Oslo', zip: '0150' } }]);
+  });
+
+  it('refuses an INSERT whose dotted fields collide', async () => {
+    const { connection, collection } = fakeCollection();
+    await expect(
+      mongoDbAdapter.query(connection, "INSERT INTO people (address, address.city) VALUES ('x', 'Oslo')", [])
+    ).rejects.toThrow(/address.*address\.city/);
+    expect(collection.insertOne).not.toHaveBeenCalled();
+  });
+
+  it('reads a dotted column back under the name the SELECT used', async () => {
+    const { connection, collection } = fakeCollection([{ _id: 'a1', name: 'Ana', address: { city: 'Oslo' } }]);
+    const rows = await mongoDbAdapter.query(connection, 'SELECT name, address.city FROM people WHERE address.city = ?', ['Oslo']);
+    expect(collection.find).toHaveBeenCalledWith(
+      { 'address.city': 'Oslo' },
+      { projection: { name: 1, 'address.city': 1, _id: 0 } }
+    );
+    expect(rows).toEqual([{ name: 'Ana', 'address.city': 'Oslo' }]);
+  });
+
+  it('says how many rows went in when an ordered insertMany stops at a row', async () => {
+    const { connection, collection } = fakeCollection();
+    const failure = Object.assign(new Error('E11000 duplicate key error collection: app.people index: _id_'), {
+      name: 'MongoBulkWriteError',
+      insertedCount: 1,
+      insertedIds: { 0: 'a1' },
+      writeErrors: [{ index: 1, errmsg: 'E11000 duplicate key error' }],
+    });
+    collection.insertMany.mockRejectedValueOnce(failure);
+    const error = (await mongoDbAdapter
+      .query(connection, "INSERT INTO people (name) VALUES ('Ana'), ('Bo'), ('Cy')", [])
+      .catch((e: unknown) => e)) as Error & { insertedIds?: string[] };
+    expect(error.message).toMatch(/^MongoDB: 1 of 3 rows inserted before row 2 failed: E11000/);
+    // What was written, for a caller that reports it.
+    expect(error.insertedIds).toEqual(['a1']);
+  });
+
+  it('returns _id only when the SELECT names it (SELECT * always has it)', async () => {
+    const { connection, collection } = fakeCollection([{ _id: 'a1', name: 'Ana' }]);
+    expect(await mongoDbAdapter.query(connection, 'SELECT _id, name FROM people', [])).toEqual([{ _id: 'a1', name: 'Ana' }]);
+    expect(collection.find).toHaveBeenLastCalledWith({}, { projection: { _id: 1, name: 1 } });
+    expect(await mongoDbAdapter.query(connection, 'SELECT name FROM people', [])).toEqual([{ name: 'Ana' }]);
+    expect(await mongoDbAdapter.query(connection, 'SELECT * FROM people', [])).toEqual([{ _id: 'a1', name: 'Ana' }]);
+  });
+});
+
