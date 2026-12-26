@@ -95,3 +95,25 @@ describe('SQLite UNIQUE constraints and function defaults survive a migration', 
     expect(second.tables.filter((t) => t.status !== 'UNCHANGED').map((t) => t.tableName)).toEqual([]);
   });
 });
+
+it('gives two foreign keys to one parent different names', async () => {
+  const path = join(tmpdir(), `fox-sqlite-rt-fk-${stamp}.db`);
+  const db = new Database(path);
+  db.exec(`
+    CREATE TABLE users (id INTEGER PRIMARY KEY);
+    CREATE TABLE posts (
+      id INTEGER PRIMARY KEY,
+      made_by INTEGER REFERENCES users (id),
+      seen_by INTEGER REFERENCES users (id)
+    );
+  `);
+  db.close();
+  try {
+    const provider = new SqliteProvider();
+    const posts = (await provider.getTables({ database: path }, 'main')).find((t) => t.name === 'posts')!;
+    expect(new Set(posts.foreignKeys.map((f) => f.name)).size).toBe(2);
+    expect(posts.foreignKeys.map((f) => f.name)).toContain('fk_posts_users');
+  } finally {
+    rmSync(path, { force: true });
+  }
+});

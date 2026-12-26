@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { oracleAdapter } from './oracle.adapter.js';
+import { keepStoredFields, oracleAdapter } from './oracle.adapter.js';
 
 /**
  * node-oracledb defaults `autoCommit` to false, and closing a connection rolls
@@ -173,4 +173,44 @@ describe('oracle adapter · dates and times', () => {
     expect(pooledConn.execute).not.toHaveBeenCalled();
   });
 
+});
+
+describe('oracle adapter · the hour daylight saving skips', () => {
+  const zone = process.env.TZ;
+  afterEach(() => {
+    if (zone === undefined) delete process.env.TZ;
+    else process.env.TZ = zone;
+    (oracleAdapter as any).driver = undefined;
+  });
+
+  /** The driver's own factory (oracledb/lib/util.js). */
+  const factory = () => ({
+    makeDate: (local: boolean, y: number, mo: number, d: number, h: number, mi: number, s: number, ms: number) =>
+      local ? new Date(y, mo - 1, d, h, mi, s, ms) : new Date(Date.UTC(y, mo - 1, d, h, mi, s, ms)),
+  });
+
+  async function shown(value: Date): Promise<string> {
+    let handler: any;
+    const driver = { DB_TYPE_TIMESTAMP: 'ts', DB_TYPE_DATE: 'date' };
+    (oracleAdapter as any).driver = driver;
+    const conn = { execute: async (_s: string, _p: unknown[], o: any) => { handler = o.fetchTypeHandler; return { rows: [] }; } };
+    await oracleAdapter.query({ _type: 'tx', conn } as any, 'SELECT 1 FROM DUAL', []);
+    return handler({ dbType: 'ts' }).converter(value);
+  }
+
+  it('is shown as stored', async () => {
+    process.env.TZ = 'America/New_York';
+    const util = factory();
+    expect(await shown(util.makeDate(true, 2024, 3, 10, 2, 30, 0, 0))).toBe('2024-03-10 03:30:00');
+    keepStoredFields(util);
+    keepStoredFields(util);
+    expect(await shown(util.makeDate(true, 2024, 3, 10, 2, 30, 0, 5))).toBe('2024-03-10 02:30:00.005');
+    expect(await shown(util.makeDate(true, 2024, 3, 10, 3, 30, 0, 0))).toBe('2024-03-10 03:30:00');
+    // A zoned value is an instant: still the plain Date it was.
+    expect(util.makeDate(false, 2024, 3, 10, 2, 30, 0, 0).toISOString()).toBe('2024-03-10T02:30:00.000Z');
+  });
+
+  it('leaves a driver without that factory alone', () => {
+    expect(() => { keepStoredFields(undefined); keepStoredFields({}); }).not.toThrow();
+  });
 });

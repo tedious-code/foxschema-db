@@ -176,6 +176,15 @@ export class SqliteProvider implements SchemaProvider {
         referencedTable: fk.table,
         referencedColumn: fk.to,
       })).map((g) => g.fk);
+      // A second key to the same parent needs a name of its own: PostgreSQL and
+      // most others refuse two constraints with one name.
+      const fkNames = new Set<string>();
+      for (const fk of fkList) {
+        const base = fk.name;
+        if (fkNames.has(fk.name)) fk.name = `${base}_${fk.columns.join('_')}`;
+        for (let n = 2; fkNames.has(fk.name); n++) fk.name = `${base}_${n}`;
+        fkNames.add(fk.name);
+      }
 
       const idxCandidates = inConstraintOrder(rawIdxList.filter((ix) => ix.origin !== 'pk'));
       const tableIdxs = await mapPool(idxCandidates, PRAGMA_CONCURRENCY, async (ix) => {
