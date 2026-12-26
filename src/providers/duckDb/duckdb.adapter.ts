@@ -3,6 +3,7 @@ import { resolve, sep } from 'node:path';
 import { type ConnectionOptions, type DriverAdapter } from '@foxschema/sql';
 import { requireDriver } from '../../cores/driver-loader.js';
 import { assertSafeEmbeddedDatabasePath } from '../../cores/embedded-db-guard.js';
+import { SharedFileHandles } from '../../cores/shared-file-handles.js';
 
 /**
  * The one folder DuckDB SQL may write to or read from: where the Backup panel
@@ -48,15 +49,19 @@ interface DuckHandle {
   conn: any;
   /** The backups folder the instance was opened with (its allowed_directories). */
   backupDir: string;
-  /** A connection of its own on the shared instance, closed on release. */
-  dedicated?: boolean;
+  /**
+   * Set on a connection of its own, closed on release: the shared handle whose
+   * instance it runs on, which must stay open as long.
+   */
+  sharedHandle?: DuckHandle;
 }
 
 /**
  * DuckDB adapter via @duckdb/node-api (async). DuckDB is embedded like SQLite —
  * the "connection string" is a file path (or ':memory:'). One instance +
  * connection is cached per path; different files (e.g. a source and target DB)
- * get independent handles.
+ * get independent handles. A file that changed is opened again
+ * (cores/shared-file-handles.ts).
  *
  * getRowObjects() returns BIGINT columns as JS bigint; introspection code
  * expects plain numbers/strings, so query() coerces bigint to Number.
@@ -65,7 +70,13 @@ class DuckDbAdapter implements DriverAdapter {
   readonly dialect = 'duckdb';
   readonly packageName = '@duckdb/node-api';
 
-  private handles = new Map<string, Promise<DuckHandle>>();
+  private shared = new SharedFileHandles<DuckHandle>({
+    open: (path) => this.open(path),
+    close: (handle) => {
+      try { handle.conn?.closeSync?.(); } catch { /* ignore */ }
+      try { handle.instance?.closeSync?.(); } catch { /* ignore */ }
+    },
+  });
   private api: any;
 
   private load(): any {
@@ -74,56 +85,60 @@ class DuckDbAdapter implements DriverAdapter {
     return this.api;
   }
 
-  async acquire(connectionString: string, options: ConnectionOptions, pooled: boolean): Promise<DuckHandle> {
-    const shared = await this.sharedHandle(connectionString, options);
+  async acquire(connectionString: string, _options: ConnectionOptions, pooled: boolean): Promise<DuckHandle> {
+    assertSafeEmbeddedDatabasePath(connectionString);
+    const shared = await this.shared.acquire(connectionString);
     if (pooled) return shared;
     // A dedicated caller (an editor session, a migration) holds a transaction
     // across calls; on the shared connection a BEGIN would take every other
     // caller into it. A second connection on the same instance has its own
     // transaction, and the instance-wide settings (the external-access lock
     // below) apply to it as they do to the first.
-    return { instance: shared.instance, conn: await shared.instance.connect(), backupDir: shared.backupDir, dedicated: true };
+    try {
+      return {
+        instance: shared.instance,
+        conn: await shared.instance.connect(),
+        backupDir: shared.backupDir,
+        sharedHandle: shared,
+      };
+    } catch (error) {
+      this.shared.release(shared);
+      throw error;
+    }
   }
 
-  private async sharedHandle(connectionString: string, _options: ConnectionOptions): Promise<DuckHandle> {
-    assertSafeEmbeddedDatabasePath(connectionString);
-    let pending = this.handles.get(connectionString);
-    if (!pending) {
-      const { DuckDBInstance } = this.load();
-      pending = (async () => {
-        const instance = await DuckDBInstance.create(connectionString);
-        const conn = await instance.connect();
-        const backupDir = duckDbBackupDir();
-        // Disable host filesystem / external file-reader access (`read_text`,
-        // `read_csv`, `ATTACH`, `COPY ... TO/FROM`, extension installs) at the
-        // DuckDB engine layer and lock configuration so user SQL cannot re-enable
-        // it to read FoxSchema's internal DB or encryption key.
-        //
-        // One folder stays reachable: the backups folder, so the Backup panel's
-        // EXPORT DATABASE can write there. DuckDB refuses `..` escapes and
-        // siblings that only share a name prefix, and the lock below stops SQL
-        // widening the list.
-        await conn.run(`SET allowed_directories = [${sqlLiteral(backupDir + sep)}]`);
-        await conn.run('SET enable_external_access = false');
-        await conn.run('SET lock_configuration = true');
-        return { instance, conn, backupDir };
-      })();
-      this.handles.set(connectionString, pending);
-      pending.catch(() => {
-        if (this.handles.get(connectionString) === pending) {
-          this.handles.delete(connectionString);
-        }
-      });
-    }
-    return pending;
+  private async open(connectionString: string): Promise<DuckHandle> {
+    const { DuckDBInstance } = this.load();
+    const instance = await DuckDBInstance.create(connectionString);
+    const conn = await instance.connect();
+    const backupDir = duckDbBackupDir();
+    // Disable host filesystem / external file-reader access (`read_text`,
+    // `read_csv`, `ATTACH`, `COPY ... TO/FROM`, extension installs) at the
+    // DuckDB engine layer and lock configuration so user SQL cannot re-enable
+    // it to read FoxSchema's internal DB or encryption key.
+    //
+    // One folder stays reachable: the backups folder, so the Backup panel's
+    // EXPORT DATABASE can write there. DuckDB refuses `..` escapes and
+    // siblings that only share a name prefix, and the lock below stops SQL
+    // widening the list.
+    await conn.run(`SET allowed_directories = [${sqlLiteral(backupDir + sep)}]`);
+    await conn.run('SET enable_external_access = false');
+    await conn.run('SET lock_configuration = true');
+    return { instance, conn, backupDir };
   }
 
   async release(handle: DuckHandle): Promise<void> {
-    // The shared handle is cached and closed in closeAll(). A dedicated
-    // connection closes now, which rolls back what it left open.
-    if (handle?.dedicated) {
-      try { handle.conn?.closeSync?.(); } catch { /* ignore */ }
+    if (!handle) return;
+    if (!handle.sharedHandle) {
+      this.shared.release(handle);
+      return;
     }
+    // A dedicated connection closes now, which rolls back what it left open.
+    // Cleared so a second release cannot let go of the instance twice.
+    const shared = handle.sharedHandle;
+    handle.sharedHandle = undefined;
+    try { handle.conn?.closeSync?.(); } catch { /* ignore */ }
+    this.shared.release(shared);
   }
 
   async query<T = Record<string, unknown>>(handle: DuckHandle, sql: string, params: readonly unknown[]): Promise<T[]> {
@@ -152,17 +167,7 @@ class DuckDbAdapter implements DriverAdapter {
   }
 
   async closeAll(): Promise<void> {
-    const pending = Array.from(this.handles.values());
-    this.handles.clear();
-    await Promise.all(
-      pending.map(async (p) => {
-        try {
-          const h = await p;
-          h.conn?.closeSync?.();
-          h.instance?.closeSync?.();
-        } catch { /* ignore */ }
-      })
-    );
+    await this.shared.closeAll();
   }
 }
 
