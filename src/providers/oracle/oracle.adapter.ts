@@ -5,7 +5,7 @@ import {
   disposePoolEndOrClose,
 } from '../../cores/pool-cache.js';
 import { connectTimeoutSeconds } from '../../cores/timeouts.js';
-import { requireDriver } from '../../cores/driver-loader.js';
+import { driverRequire, requireDriver } from '../../cores/driver-loader.js';
 import { AffectedRowsLog } from '../../cores/affected-rows.js';
 
 /**
@@ -18,6 +18,30 @@ type OracleHandle =
 
 const pad = (n: number, width = 2) => String(n).padStart(width, '0');
 
+/** The fields a zoneless value was read from, on the Date the driver made of them. */
+const STORED = Symbol('stored date fields');
+
+/**
+ * Keep the stored fields of a zoneless value on its Date.
+ *
+ * The driver builds that Date in the server's own time zone, where the hour
+ * that daylight saving skips does not exist: 02:30 became 03:30, on screen and
+ * in rows copied to another database. The driver offers no setting for this,
+ * so its date factory is wrapped. If a release moves it, dates are read as
+ * they were before.
+ */
+export function keepStoredFields(util: any): void {
+  const make = util?.makeDate;
+  if (typeof make !== 'function' || make[STORED]) return;
+  const wrapped = (useLocal: boolean, ...fields: number[]) => {
+    const date = make(useLocal, ...fields);
+    if (useLocal) Object.defineProperty(date, STORED, { value: fields });
+    return date;
+  };
+  (wrapped as any)[STORED] = true;
+  util.makeDate = wrapped;
+}
+
 /**
  * A zoneless DATE or TIMESTAMP as its wall-clock text.
  *
@@ -29,11 +53,12 @@ const pad = (n: number, width = 2) => String(n).padStart(width, '0');
  */
 function wallClockText(value: Date | null, withFraction: boolean): string | null {
   if (!(value instanceof Date) || Number.isNaN(value.getTime())) return value as null;
-  const text =
-    `${pad(value.getFullYear(), 4)}-${pad(value.getMonth() + 1)}-${pad(value.getDate())} ` +
-    `${pad(value.getHours())}:${pad(value.getMinutes())}:${pad(value.getSeconds())}`;
-  const ms = value.getMilliseconds();
-  return withFraction && ms > 0 ? `${text}.${pad(ms, 3)}` : text;
+  const [year, month, day, hour, minute, second, ms] = ((value as any)[STORED] as number[] | undefined) ?? [
+    value.getFullYear(), value.getMonth() + 1, value.getDate(),
+    value.getHours(), value.getMinutes(), value.getSeconds(), value.getMilliseconds(),
+  ];
+  const text = `${pad(year!, 4)}-${pad(month!)}-${pad(day!)} ${pad(hour!)}:${pad(minute!)}:${pad(second!)}`;
+  return withFraction && ms! > 0 ? `${text}.${pad(ms!, 3)}` : text;
 }
 
 /**
@@ -52,6 +77,11 @@ class OracleAdapter implements DriverAdapter {
   private load(): any {
     if (this.driver) return this.driver;
     this.driver = requireDriver(this.packageName, this.dialect);
+    try {
+      keepStoredFields(driverRequire('oracledb/lib/util.js'));
+    } catch {
+      /* moved in this release: see keepStoredFields */
+    }
     return this.driver;
   }
 
