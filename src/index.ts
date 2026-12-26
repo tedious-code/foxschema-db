@@ -45,6 +45,7 @@ export {
 
 // Provider/adapter registries
 export { getAdapter, ADAPTERS } from './providers/adapter-registry.js';
+export { mysqlConnectError, mysqlKeyRetrieval, type MysqlTarget } from './providers/mysql/mysql.key-retrieval.js';
 export { getRegisteredProvider, PROVIDERS } from './providers/provider-registry.js';
 // Add-on dialects (Db2 lives in @foxschema/db-db2).
 export {

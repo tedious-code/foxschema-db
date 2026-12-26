@@ -4,6 +4,7 @@ import { guardClientErrors, guardPoolErrors } from '../../cores/pool-error-guard
 import { connectTimeoutMs } from '../../cores/timeouts.js';
 import { requireDriver } from '../../cores/driver-loader.js';
 import { AffectedRowsLog } from '../../cores/affected-rows.js';
+import { mysqlConnectError, mysqlKeyRetrieval } from './mysql.key-retrieval.js';
 
 /** OK-packet server status bits (MySQL `SERVER_STATUS_*`). */
 const SERVER_STATUS_IN_TRANS = 1;
@@ -89,6 +90,14 @@ class MysqlAdapter implements DriverAdapter {
   }
 
   async acquire(connectionString: string, options: ConnectionOptions, pooled: boolean): Promise<any> {
+    try {
+      return await this.open(connectionString, options, pooled);
+    } catch (error) {
+      throw mysqlConnectError(error);
+    }
+  }
+
+  private async open(connectionString: string, options: ConnectionOptions, pooled: boolean): Promise<any> {
     const mysql = this.load();
 
     const ssl = options.ssl?.enabled
@@ -109,6 +118,7 @@ class MysqlAdapter implements DriverAdapter {
     // interleaved with other pooled work; pooled connections for reads.
     if (!pooled) {
       const conn = await mysql.createConnection({
+        ...mysqlKeyRetrieval({ uri: connectionString }),
         uri: connectionString,
         ssl,
         connectTimeout: connectTimeoutMs(options, 10_000),
@@ -125,9 +135,12 @@ class MysqlAdapter implements DriverAdapter {
       return conn;
     }
 
-    const pool = await this.pools.getOrCreate(connectionString, () =>
+    // A pasted URL is the same with TLS on or off. Keyed by it alone, turning TLS
+    // on would get the old pool back, and the same refusal.
+    const pool = await this.pools.getOrCreate(ssl ? `${connectionString}|tls` : connectionString, () =>
       guardPoolErrors(
         mysql.createPool({
+          ...mysqlKeyRetrieval({ uri: connectionString }),
           uri: connectionString,
           ssl,
           connectionLimit: options.pool?.max ?? 10,
