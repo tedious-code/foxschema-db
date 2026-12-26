@@ -218,3 +218,73 @@ describe('mysql adapter · dates and times are the engine text', () => {
     for (const config of configs) expect(config).toMatchObject({ dateStrings: true });
   });
 });
+
+/**
+ * 2026-12-25: since mysql2 3.27 a MySQL 8 server that has not cached the
+ * account refuses a sign-in without TLS unless `allowPublicKeyRetrieval` is
+ * set. Fox sets it for this machine only: over a network the key can be
+ * swapped and the password read.
+ */
+describe('mysql adapter · signing in to MySQL 8 without TLS', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  const refusal = () => Object.assign(new Error('… set `allowPublicKeyRetrieval` to `true` …'), { code: 'PUBLIC_KEY_RETRIEVAL_NOT_ALLOWED' });
+  const at = (host: string) => `mysql://u:p@${host}:3306/keys_${stamp++}`;
+
+  async function configsFor(uri: string): Promise<Record<string, unknown>[]> {
+    const { createConnection, createPool } = stubDriver(fakeConnection({}));
+    await mysqlAdapter.acquire(uri, {}, true);
+    await mysqlAdapter.acquire(uri, {}, false);
+    return [...createPool.mock.calls, ...createConnection.mock.calls].map((c) => (c as unknown[])[0] as Record<string, unknown>);
+  }
+
+  it.each(['localhost', 'LOCALHOST', '127.0.0.1', '127.8.9.1', '[::1]'])('fetches the server key from %s', async (host) => {
+    const configs = await configsFor(at(host));
+    expect(configs).toHaveLength(2);
+    for (const config of configs) expect(config.allowPublicKeyRetrieval).toBe(true);
+  });
+
+  it.each(['db.example.com', '10.0.0.5', '128.0.0.1', '127.0.0.1.example.com', 'localhost.example.com', '[2001:db8::1]'])(
+    'never fetches it from %s',
+    async (host) => {
+      const configs = await configsFor(at(host));
+      expect(configs).toHaveLength(2);
+      for (const config of configs) expect(config).not.toHaveProperty('allowPublicKeyRetrieval');
+    }
+  );
+
+  it('leaves a URL that decides for itself alone', async () => {
+    for (const config of await configsFor(`${at('127.0.0.1')}?allowPublicKeyRetrieval=false`)) {
+      expect(config).not.toHaveProperty('allowPublicKeyRetrieval');
+    }
+  });
+
+  it.each([true, false])('says to turn on TLS when the driver refuses (pooled: %s)', async (pooled) => {
+    const { createConnection, pool } = stubDriver(fakeConnection({}));
+    createConnection.mockRejectedValue(refusal());
+    pool.getConnection.mockRejectedValue(refusal());
+    const failed = mysqlAdapter.acquire(at('db.example.com'), {}, pooled);
+    await expect(failed).rejects.toMatchObject({
+      message: expect.stringContaining('Turn on TLS'),
+      code: 'PUBLIC_KEY_RETRIEVAL_NOT_ALLOWED',
+    });
+    await expect(failed).rejects.not.toThrow(/allowPublicKeyRetrieval/);
+  });
+
+  it('passes other errors through unchanged', async () => {
+    const { createConnection } = stubDriver(fakeConnection({}));
+    const denied = Object.assign(new Error('Access denied'), { code: 'ER_ACCESS_DENIED_ERROR' });
+    createConnection.mockRejectedValue(denied);
+    await expect(mysqlAdapter.acquire(at('db.example.com'), {}, false)).rejects.toBe(denied);
+  });
+
+  it('opens a new pool when TLS is turned on for the same URL', async () => {
+    const { createPool } = stubDriver(fakeConnection({}));
+    const uri = at('db.example.com');
+    await mysqlAdapter.acquire(uri, {}, true);
+    await mysqlAdapter.acquire(uri, { ssl: { enabled: true } }, true);
+    expect(createPool).toHaveBeenCalledTimes(2);
+  });
+});
