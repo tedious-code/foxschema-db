@@ -301,6 +301,11 @@ export class PostgresProvider implements SchemaProvider {
            JOIN pg_class c ON c.oid = s.seqrelid
            JOIN pg_namespace n ON n.oid = c.relnamespace
            WHERE n.nspname = $1
+             -- An identity column's own sequence is part of the column: it is
+             -- created and dropped with it, and cannot be dropped alone.
+             AND NOT EXISTS (
+               SELECT 1 FROM pg_depend d
+               WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'i')
            ORDER BY c.relname`,
           [schemaName]
         ),
