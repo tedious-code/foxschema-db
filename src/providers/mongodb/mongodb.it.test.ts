@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { mongoDbAdapter } from './mongodb.adapter.js';
+import { MongoDbProvider } from './mongodb.provider.js';
 
 /**
  * Runs against a real mongod. Skipped unless FOX_MONGO_URL is set:
@@ -135,5 +136,19 @@ maybe('mongodb adapter against a live server', () => {
     const rows = await q(`SELECT * FROM ${table} WHERE profile.city = ?`, ['Oslo']);
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ id: 77 });
+  });
+
+  it('the provider tests the connection and lists the collection with its fields', async () => {
+    const provider = new MongoDbProvider();
+    const option = { connectionString: URL!, database: 'foxtest' } as any;
+    expect(await provider.testConnection(option)).toBe(true);
+    expect(await provider.detectVersion(option)).toMatch(/^\d+\.\d+/);
+    expect(await provider.listSchemas(option)).toContain('foxtest');
+
+    await raw().insertOne({ id: 78, seen: new Date(0) });
+    const found = (await provider.getTables(option, 'foxtest')).find((t) => t.name === table);
+    expect(found).toMatchObject({ storeType: 'collection', objectType: 'TABLE' });
+    const types = Object.fromEntries(found!.columns.map((c) => [c.name, c.type]));
+    expect(types).toMatchObject({ _id: 'objectId', name: 'string', profile: 'object', seen: 'date' });
   });
 });
