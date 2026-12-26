@@ -2,18 +2,26 @@ import { assertSafeSqliteSql, type ConnectionOptions, type DriverAdapter } from 
 import { requireDriver } from '../../cores/driver-loader.js';
 import { assertSafeEmbeddedDatabasePath } from '../../cores/embedded-db-guard.js';
 import { AffectedRowsLog } from '../../cores/affected-rows.js';
+import { SharedFileHandles } from '../../cores/shared-file-handles.js';
 
 /**
  * SQLite adapter via better-sqlite3 (synchronous API, wrapped in Promises).
  * The "connection" is the open Database object; the file path is the
  * connection string (use ':memory:' for in-memory databases).
- * SQLite has no real connection pools — we cache one db handle per path.
+ * SQLite has no real connection pools — we cache one db handle per path, and
+ * open it again when the file there changes (cores/shared-file-handles.ts).
  */
 class SqliteAdapter implements DriverAdapter {
   readonly dialect = 'sqlite';
   readonly packageName = 'better-sqlite3';
 
-  private dbs = new Map<string, any>();
+  private shared = new SharedFileHandles<any>({
+    open: (path) => this.open(path),
+    close: (db) => {
+      try { db.close(); } catch { /* ignore */ }
+    },
+    inTransaction: (db) => db.inTransaction === true,
+  });
   private driver: any;
   private affected = new AffectedRowsLog();
 
@@ -48,18 +56,16 @@ class SqliteAdapter implements DriverAdapter {
       db.__dedicated = true;
       return db;
     }
-    let db = this.dbs.get(connectionString);
-    if (!db) {
-      db = this.open(connectionString);
-      this.dbs.set(connectionString, db);
-    }
-    return db;
+    return this.shared.acquire(connectionString);
   }
 
   async release(db: any): Promise<void> {
-    // The cached handle is closed in closeAll(); a dedicated one now. Closing
-    // rolls back a transaction still open on it.
-    if (db?.__dedicated && db.open) {
+    if (!db) return;
+    // The cached handle stays open for the next caller; a dedicated one closes
+    // now. Closing rolls back a transaction still open on it.
+    if (!db.__dedicated) {
+      this.shared.release(db);
+    } else if (db.open) {
       try { db.close(); } catch { /* ignore */ }
     }
   }
@@ -106,10 +112,7 @@ class SqliteAdapter implements DriverAdapter {
   }
 
   async closeAll(): Promise<void> {
-    for (const db of this.dbs.values()) {
-      try { db.close(); } catch { /* ignore */ }
-    }
-    this.dbs.clear();
+    await this.shared.closeAll();
   }
 }
 
