@@ -1,5 +1,5 @@
 import { type ConnectionOptions, type DriverAdapter } from '@foxschema/sql';
-import { BoundedPoolCache, disposePoolEndOrClose } from '../../cores/pool-cache.js';
+import { BoundedPoolCache, disposePoolEndOrClose, tlsPoolKey } from '../../cores/pool-cache.js';
 import { guardClientErrors, guardPoolErrors } from '../../cores/pool-error-guard.js';
 import { connectTimeoutMs } from '../../cores/timeouts.js';
 import { requireDriver } from '../../cores/driver-loader.js';
@@ -103,6 +103,9 @@ class MysqlAdapter implements DriverAdapter {
     const ssl = options.ssl?.enabled
       ? {
           rejectUnauthorized: options.ssl.rejectUnauthorized ?? false,
+          // mysql2 checks who signed the certificate but not whose it is, so
+          // any server with a valid certificate would get the password.
+          verifyIdentity: options.ssl.rejectUnauthorized === true,
           ca: options.ssl.ca,
           cert: options.ssl.cert,
           key: options.ssl.key,
@@ -136,8 +139,9 @@ class MysqlAdapter implements DriverAdapter {
     }
 
     // A pasted URL is the same with TLS on or off. Keyed by it alone, turning TLS
-    // on would get the old pool back, and the same refusal.
-    const pool = await this.pools.getOrCreate(ssl ? `${connectionString}|tls` : connectionString, () =>
+    // on would get the old pool back, and the same refusal; turning the
+    // certificate check on would get connections made without it.
+    const pool = await this.pools.getOrCreate(tlsPoolKey(connectionString, options), () =>
       guardPoolErrors(
         mysql.createPool({
           ...mysqlKeyRetrieval({ uri: connectionString }),

@@ -287,4 +287,23 @@ describe('mysql adapter · signing in to MySQL 8 without TLS', () => {
     await mysqlAdapter.acquire(uri, { ssl: { enabled: true } }, true);
     expect(createPool).toHaveBeenCalledTimes(2);
   });
+
+  it('opens a new pool when the certificate check is turned on for the same URL', async () => {
+    const { createPool } = stubDriver(fakeConnection({}));
+    const uri = at('db.example.com');
+    await mysqlAdapter.acquire(uri, { ssl: { enabled: true } }, true);
+    await mysqlAdapter.acquire(uri, { ssl: { enabled: true, rejectUnauthorized: true } }, true);
+    await mysqlAdapter.acquire(uri, { ssl: { enabled: true, rejectUnauthorized: true, ca: 'OTHER' } }, true);
+    expect(createPool).toHaveBeenCalledTimes(3);
+  });
+
+  it.each([true, false])('checks the server name along with the certificate (pooled: %s)', async (pooled) => {
+    const { createConnection, createPool } = stubDriver(fakeConnection({}));
+    const sslOf = async (ssl: { enabled: boolean; rejectUnauthorized?: boolean }) => {
+      await mysqlAdapter.acquire(at('db.example.com'), { ssl }, pooled);
+      return ((pooled ? createPool : createConnection).mock.lastCall as unknown as [{ ssl: unknown }])[0].ssl;
+    };
+    expect(await sslOf({ enabled: true, rejectUnauthorized: true })).toMatchObject({ rejectUnauthorized: true, verifyIdentity: true });
+    expect(await sslOf({ enabled: true })).toMatchObject({ rejectUnauthorized: false, verifyIdentity: false });
+  });
 });

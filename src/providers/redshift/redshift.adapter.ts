@@ -1,6 +1,6 @@
 import { type ConnectionOptions, type DriverAdapter } from '@foxschema/sql';
 import { assertSafeIdentifier } from '../../cores/sql-identifier.js';
-import { BoundedPoolCache, disposePoolEndOrClose } from '../../cores/pool-cache.js';
+import { BoundedPoolCache, disposePoolEndOrClose, tlsPoolKey } from '../../cores/pool-cache.js';
 import { guardClientErrors, guardPoolErrors } from '../../cores/pool-error-guard.js';
 import { connectTimeoutMs } from '../../cores/timeouts.js';
 import { requireDriver } from '../../cores/driver-loader.js';
@@ -40,7 +40,7 @@ class RedshiftAdapter implements DriverAdapter {
       client.__dedicated = true;
       return client;
     }
-    const pool = await this.pools.getOrCreate(connectionString, () => {
+    const pool = await this.pools.getOrCreate(tlsPoolKey(connectionString, options), () => {
       const pg = this.load();
       const pool = new pg.Pool({
         connectionString,

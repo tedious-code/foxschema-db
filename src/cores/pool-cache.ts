@@ -5,7 +5,7 @@
  * server/process memory and must never be logged. Eviction calls `dispose`
  * so idle pools do not grow without bound across many credentials.
  */
-import { nonSecretFingerprint } from '@foxschema/sql';
+import { type ConnectionOptions, nonSecretFingerprint } from '@foxschema/sql';
 
 // Re-exported so `@foxschema/db` keeps exporting it; the one copy lives in `@foxschema/sql`.
 export { nonSecretFingerprint };
@@ -31,6 +31,18 @@ export function credentialedCacheKey(parts: {
   const db = parts.database ?? '';
   const pw = nonSecretFingerprint(parts.password ?? '');
   return `${parts.connectionString}|u:${u}|db:${db}|pw:${pw}`;
+}
+
+/**
+ * Cache key for adapters whose connection string does not say whether TLS is on
+ * or the certificate is checked (MySQL family, Redshift): a connection opened
+ * without the check must never serve a caller who asked for it.
+ */
+export function tlsPoolKey(connectionString: string, options: Pick<ConnectionOptions, 'ssl'>): string {
+  const ssl = options.ssl;
+  if (!ssl?.enabled) return connectionString;
+  if (ssl.rejectUnauthorized !== true) return `${connectionString}|tls`;
+  return `${connectionString}|tls-verified|ca:${nonSecretFingerprint(ssl.ca ?? '')}`;
 }
 
 export class BoundedPoolCache<T> {
