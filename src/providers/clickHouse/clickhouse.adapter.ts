@@ -1,5 +1,5 @@
 import { type ConnectionOptions, type DriverAdapter } from '@foxschema/sql';
-import { credentialedCacheKey } from '../../cores/pool-cache.js';
+import { BoundedPoolCache, credentialedCacheKey } from '../../cores/pool-cache.js';
 import { queryTimeoutMs } from '../../cores/timeouts.js';
 import { requireDriver } from '../../cores/driver-loader.js';
 
@@ -47,7 +47,7 @@ class ClickHouseAdapter implements DriverAdapter {
   readonly dialect = 'clickhouse';
   readonly packageName = '@clickhouse/client';
 
-  private clients = new Map<string, any>();
+  private clients = new BoundedPoolCache<any>((client) => client.close());
   private mod: any;
 
   private load(): any {
@@ -69,22 +69,23 @@ class ClickHouseAdapter implements DriverAdapter {
       password,
       database,
     });
-    if (this.clients.has(clientKey)) return this.clients.get(clientKey)!;
-    const { createClient } = this.load();
-    const client = createClient({
-      url: connectionString,
-      username,
-      password,
-      database,
-      request_timeout: queryTimeoutMs(options, 30_000),
-      compression: { response: true, request: false },
+    // Nothing connects here: the client opens its sockets when a statement runs.
+    return this.clients.acquire(clientKey, () => {
+      const { createClient } = this.load();
+      return createClient({
+        url: connectionString,
+        username,
+        password,
+        database,
+        request_timeout: queryTimeoutMs(options, 30_000),
+        compression: { response: true, request: false },
+      });
     });
-    this.clients.set(clientKey, client);
-    return client;
   }
 
-  async release(_client: any): Promise<void> {
-    // HTTP is stateless — nothing to release.
+  async release(client: any): Promise<void> {
+    // Kept for the next caller, or closed if it was evicted meanwhile.
+    await this.clients.release(client);
   }
 
   async query<T = Record<string, unknown>>(client: any, sql: string, params: readonly unknown[]): Promise<T[]> {
@@ -119,9 +120,7 @@ class ClickHouseAdapter implements DriverAdapter {
   }
 
   async closeAll(): Promise<void> {
-    const clients = Array.from(this.clients.values());
-    this.clients.clear();
-    await Promise.all(clients.map((c) => (typeof c.close === 'function' ? c.close() : Promise.resolve())));
+    await this.clients.clear();
   }
 }
 
