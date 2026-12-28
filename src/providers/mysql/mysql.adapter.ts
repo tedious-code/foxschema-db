@@ -4,6 +4,7 @@ import { guardClientErrors, guardPoolErrors } from '../../cores/pool-error-guard
 import { connectTimeoutMs } from '../../cores/timeouts.js';
 import { requireDriver } from '../../cores/driver-loader.js';
 import { AffectedRowsLog } from '../../cores/affected-rows.js';
+import { batchesOfRowEvents, type BatchReadOptions } from '../../cores/row-batches.js';
 import { mysqlConnectError, mysqlKeyRetrieval } from './mysql.key-retrieval.js';
 
 /** OK-packet server status bits (MySQL `SERVER_STATUS_*`). */
@@ -67,6 +68,62 @@ function okHeader(rows: unknown): { serverStatus?: number; affectedRows?: number
     return last as { serverStatus: number };
   }
   return undefined;
+}
+
+/** What a statement read in batches reported besides its rows. */
+interface MysqlReadResult {
+  /** The columns of its first result set; empty for a write. */
+  fields: { name: string }[];
+  /** Its last OK packet, when it sent one: a write, or the end of a CALL. */
+  header?: unknown;
+}
+
+/**
+ * One statement on a mysql2 promise connection, a batch of rows at a time.
+ * `config` is mysql2's own query options. A CALL can return several result
+ * sets: the rows are those of the first. `onResult` runs when it has ended.
+ */
+export function readMysqlBatches<T>(
+  connection: any,
+  config: Record<string, unknown>,
+  options: BatchReadOptions,
+  onResult?: (result: MysqlReadResult) => void
+): AsyncGenerator<T[]> {
+  // The callback connection under mysql2's promise wrapper: only it has row events.
+  const core = connection.connection;
+  return batchesOfRowEvents<T>(
+    {
+      start(row, end) {
+        const result: MysqlReadResult = { fields: [] };
+        let firstSet: number | undefined;
+        let over = false;
+        const finish = (error?: unknown) => {
+          // mysql2 emits `end` after `error` too.
+          if (over) return;
+          over = true;
+          core.removeListener('error', finish);
+          if (error === undefined) onResult?.(result);
+          end(error);
+        };
+        // A connection lost mid-read is reported on the connection, not the query.
+        core.once('error', finish);
+        const query = core.query(config);
+        query.on('fields', (fields: { name: string }[] | undefined) => {
+          if (fields && result.fields.length === 0) result.fields = fields;
+        });
+        query.on('result', (value: unknown, set?: number) => {
+          // An OK packet comes without a result-set number.
+          if (set === undefined) result.header = value;
+          else if (set === (firstSet ??= set)) row(value as T);
+        });
+        query.on('error', finish);
+        query.on('end', () => finish());
+      },
+      pause: () => core.pause(),
+      resume: () => core.resume(),
+    },
+    options
+  );
 }
 
 /**
@@ -220,17 +277,33 @@ class MysqlAdapter implements DriverAdapter {
     return rows as T[];
   }
 
+  readBatches<T = Record<string, unknown>>(
+    connection: any,
+    sql: string,
+    params: readonly unknown[],
+    options: BatchReadOptions
+  ): AsyncGenerator<T[]> {
+    return readMysqlBatches<T>(connection, { sql, values: params }, options, ({ header }) =>
+      this.observe(connection, sql, header)
+    );
+  }
+
   /**
    * `rowsAsArray` makes mysql2 return arrays plus field metadata, so a join
    * that selects `id` from two tables keeps both columns instead of collapsing
    * them onto one key of a row object.
    */
-  async queryPositional(connection: any, sql: string, params: readonly unknown[]) {
-    const [rows, fields] = await connection.query({
-      sql,
-      values: params as unknown[],
-      rowsAsArray: true,
-    });
+  async queryPositional(connection: any, sql: string, params: readonly unknown[], maxRows?: number) {
+    const config = { sql, values: params as unknown[], rowsAsArray: true };
+    if (maxRows !== undefined) {
+      let result: MysqlReadResult | undefined;
+      let kept: unknown[][] = [];
+      const batches = readMysqlBatches<unknown[]>(connection, config, { batchSize: maxRows, maxRows }, (r) => (result = r));
+      for await (const batch of batches) kept = kept.concat(batch);
+      this.observe(connection, sql, result?.header);
+      return { columns: (result?.fields ?? []).map((f) => f.name), rows: kept };
+    }
+    const [rows, fields] = await connection.query(config);
     this.observe(connection, sql, rows);
     return {
       columns: ((fields ?? []) as { name: string }[]).map((f) => f.name),

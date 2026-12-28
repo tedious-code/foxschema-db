@@ -45,8 +45,17 @@ export function tlsPoolKey(connectionString: string, options: Pick<ConnectionOpt
   return `${connectionString}|tls-verified|ca:${nonSecretFingerprint(ssl.ca ?? '')}`;
 }
 
+interface PoolEntry<T> {
+  pool: T;
+  lastUsed: number;
+  /** Callers between {@link BoundedPoolCache.acquire} and release. */
+  holders: number;
+}
+
 export class BoundedPoolCache<T> {
-  private readonly entries = new Map<string, { pool: T; lastUsed: number }>();
+  private readonly entries = new Map<string, PoolEntry<T>>();
+  /** Pools with a holder, evicted ones included: those are disposed at the last release. */
+  private readonly held = new Map<T, PoolEntry<T>>();
   /** In-flight creations so concurrent getOrCreate for the same key share one pool. */
   private readonly pending = new Map<string, Promise<T>>();
   private readonly maxPools: number;
@@ -108,7 +117,7 @@ export class BoundedPoolCache<T> {
           winner.lastUsed = Date.now();
           return winner.pool;
         }
-        this.entries.set(key, { pool, lastUsed: Date.now() });
+        this.entries.set(key, { pool, lastUsed: Date.now(), holders: 0 });
         return pool;
       } finally {
         this.pending.delete(key);
@@ -119,17 +128,44 @@ export class BoundedPoolCache<T> {
     return createPromise;
   }
 
+  /**
+   * {@link getOrCreate}, for a client that has no pool of its own: it is not
+   * disposed while held. Each acquire needs one {@link release}.
+   */
+  async acquire(key: string, create: () => T | Promise<T>): Promise<T> {
+    for (;;) {
+      const pool = await this.getOrCreate(key, create);
+      const entry = this.entries.get(key);
+      // Evicted between those two lines: disposed already, so get another.
+      if (entry?.pool !== pool) continue;
+      entry.holders += 1;
+      this.held.set(pool, entry);
+      return pool;
+    }
+  }
+
+  async release(pool: T): Promise<void> {
+    const entry = this.held.get(pool);
+    if (!entry) return;
+    entry.holders -= 1;
+    entry.lastUsed = Date.now();
+    if (entry.holders > 0) return;
+    this.held.delete(pool);
+    if (![...this.entries.values()].includes(entry)) await this.dispose(pool);
+  }
+
   async clear(): Promise<void> {
-    const pools = [...this.entries.values()].map((e) => e.pool);
+    const pools = new Set([...[...this.entries.values()].map((e) => e.pool), ...this.held.keys()]);
     this.entries.clear();
-    await Promise.all(pools.map((p) => Promise.resolve(this.dispose(p))));
+    this.held.clear();
+    await Promise.all([...pools].map((p) => Promise.resolve(this.dispose(p))));
   }
 
   private evictExpiredSync(): string[] {
     const now = Date.now();
     const stale: string[] = [];
     for (const [key, e] of this.entries) {
-      if (now - e.lastUsed >= this.idleTtlMs) stale.push(key);
+      if (e.holders === 0 && now - e.lastUsed >= this.idleTtlMs) stale.push(key);
     }
     return stale;
   }
@@ -141,7 +177,8 @@ export class BoundedPoolCache<T> {
   }
 
   private async evictOldest(): Promise<void> {
-    const oldest = this.entries.keys().next().value;
+    const unused = [...this.entries].find(([, entry]) => entry.holders === 0);
+    const oldest = unused?.[0] ?? this.entries.keys().next().value;
     if (oldest === undefined) return;
     await this.evictKey(oldest);
   }
@@ -150,7 +187,7 @@ export class BoundedPoolCache<T> {
     const hit = this.entries.get(key);
     if (!hit) return;
     this.entries.delete(key);
-    await Promise.resolve(this.dispose(hit.pool));
+    if (hit.holders === 0) await Promise.resolve(this.dispose(hit.pool));
   }
 }
 

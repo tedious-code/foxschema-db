@@ -1,5 +1,6 @@
 import { type ConnectionOptions, type DriverAdapter, parseSqlSubset, subsetValue } from '@foxschema/sql';
-import { credentialedCacheKey } from '../../cores/pool-cache.js';
+import { BoundedPoolCache, credentialedCacheKey } from '../../cores/pool-cache.js';
+import { connectTimeoutMs } from '../../cores/timeouts.js';
 import { requireDriver } from '../../cores/driver-loader.js';
 import { COLLECTION_TYPES, JSON_TYPE, readCollection, readKey, scanBatches, takePage } from './redis.keyspace.js';
 
@@ -52,11 +53,21 @@ export function redisRowMatchesPredicates(
   });
 }
 
+/** Say goodbye when the server is there to hear it; otherwise just hang up. */
+async function closeClient(client: any): Promise<void> {
+  try {
+    if (client.isReady) await client.quit();
+    else await client.disconnect();
+  } catch {
+    // Already closed.
+  }
+}
+
 class RedisAdapter implements DriverAdapter {
   readonly dialect = 'redis';
   readonly packageName = 'redis';
 
-  private clients = new Map<string, any>();
+  private clients = new BoundedPoolCache<any>(closeClient);
   private mod: any;
 
   private load(): any {
@@ -73,25 +84,38 @@ class RedisAdapter implements DriverAdapter {
       password: options.password || '',
       database: options.database || '0',
     });
-    let client = this.clients.get(key);
-    if (!client) {
-      client = createClient({
+    return this.clients.acquire(key, async () => {
+      let connected = false;
+      const client = createClient({
         url: connectionString,
         ...(options.username ? { username: options.username } : {}),
         ...(options.password ? { password: options.password } : {}),
+        socket: {
+          connectTimeout: connectTimeoutMs(options, 10_000),
+          // The driver retries for ever, so a first connection that fails would
+          // never say so. Once connected, a drop is retried as the driver does.
+          reconnectStrategy: (retries: number, cause?: Error) =>
+            connected ? Math.min(2 ** retries * 50, 2_000) : (cause ?? new Error('Could not connect to Redis')),
+        },
       });
       client.on('error', () => {
         // The driver emits on transient drops; throwing here would take the
         // process down. Failures surface on the command itself instead.
       });
-      await client.connect();
-      this.clients.set(key, client);
-    }
-    return client;
+      try {
+        await client.connect();
+      } catch (error) {
+        await closeClient(client);
+        throw error;
+      }
+      connected = true;
+      return client;
+    });
   }
 
-  async release(_connection: any): Promise<void> {
-    // Connections are reused; closeAll disconnects them.
+  async release(connection: any): Promise<void> {
+    // Kept for the next caller, or closed if it was evicted meanwhile.
+    await this.clients.release(connection);
   }
 
   /** `users` + id `7` → `users:7`. */
@@ -295,9 +319,7 @@ class RedisAdapter implements DriverAdapter {
   }
 
   async closeAll(): Promise<void> {
-    const clients = [...this.clients.values()];
-    this.clients.clear();
-    await Promise.all(clients.map((c) => c.quit().catch(() => undefined)));
+    await this.clients.clear();
   }
 }
 

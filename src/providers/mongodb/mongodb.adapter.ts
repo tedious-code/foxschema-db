@@ -1,5 +1,5 @@
 import { type ConnectionOptions, type DriverAdapter, parseSqlSubset, subsetValue } from '@foxschema/sql';
-import { credentialedCacheKey } from '../../cores/pool-cache.js';
+import { BoundedPoolCache, credentialedCacheKey } from '../../cores/pool-cache.js';
 import { connectTimeoutMs } from '../../cores/timeouts.js';
 import { requireDriver } from '../../cores/driver-loader.js';
 
@@ -169,7 +169,7 @@ class MongoDbAdapter implements DriverAdapter {
   readonly dialect = 'mongodb';
   readonly packageName = 'mongodb';
 
-  private clients = new Map<string, any>();
+  private clients = new BoundedPoolCache<any>((client) => client.close().catch(() => undefined));
   private mod: any;
 
   private load(): any {
@@ -187,23 +187,31 @@ class MongoDbAdapter implements DriverAdapter {
       password: options.password || '',
       database,
     });
-    let entry = this.clients.get(key);
-    if (!entry) {
+    const client = await this.clients.acquire(key, async () => {
       const client = new MongoClient(connectionString, {
         serverSelectionTimeoutMS: connectTimeoutMs(options, 10_000),
       });
-      await client.connect();
-      entry = { client, database };
-      this.clients.set(key, entry);
-    }
+      try {
+        await client.connect();
+      } catch (error) {
+        // It goes on watching for the server until it is closed.
+        await client.close().catch(() => undefined);
+        throw error;
+      }
+      return client;
+    });
     // Return a per-acquire handle. setCurrentSchema mutates `database` on the
     // handle; sharing the cached object would leave later acquires pointed at
     // whichever database the previous caller switched to.
-    return { client: entry.client, database: entry.database };
+    return { client, database };
   }
 
-  async release(_connection: any): Promise<void> {
-    // Clients are pooled by the driver and reused; closing happens in closeAll.
+  async release(connection: any): Promise<void> {
+    // Kept for the next caller, or closed if it was evicted meanwhile. Marked,
+    // so releasing one handle twice does not let go of another caller's.
+    if (!connection || connection.released) return;
+    connection.released = true;
+    await this.clients.release(connection.client);
   }
 
   async query<T = Record<string, unknown>>(
@@ -342,9 +350,7 @@ class MongoDbAdapter implements DriverAdapter {
   }
 
   async closeAll(): Promise<void> {
-    const entries = [...this.clients.values()];
-    this.clients.clear();
-    await Promise.all(entries.map((e) => e.client.close().catch(() => undefined)));
+    await this.clients.clear();
   }
 }
 
