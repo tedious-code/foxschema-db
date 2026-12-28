@@ -3,7 +3,24 @@ import {
   BoundedPoolCache,
   credentialedCacheKey,
   nonSecretFingerprint,
+  tlsPoolKey,
 } from './pool-cache.js';
+
+describe('tlsPoolKey', () => {
+  it('keeps plain, unchecked and checked connections to one URL apart', () => {
+    const keys = [
+      {},
+      { ssl: { enabled: true } },
+      { ssl: { enabled: true, rejectUnauthorized: true } },
+      { ssl: { enabled: true, rejectUnauthorized: true, ca: 'A' } },
+    ].map((options) => tlsPoolKey('postgresql://u@h/d', options));
+    expect(new Set(keys).size).toBe(4);
+  });
+
+  it('gives an unset and a switched-off check the same key: both are unchecked', () => {
+    expect(tlsPoolKey('x', { ssl: { enabled: true, rejectUnauthorized: false } })).toBe(tlsPoolKey('x', { ssl: { enabled: true } }));
+  });
+});
 
 describe('nonSecretFingerprint / credentialedCacheKey', () => {
   it('fingerprints stably without echoing the secret', () => {
