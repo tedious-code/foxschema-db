@@ -3,6 +3,7 @@ import { resolve, sep } from 'node:path';
 import { type ConnectionOptions, type DriverAdapter } from '@foxschema/sql';
 import { requireDriver } from '../../cores/driver-loader.js';
 import { assertSafeEmbeddedDatabasePath } from '../../cores/embedded-db-guard.js';
+import { sliceBatches, type BatchReadOptions } from '../../cores/row-batches.js';
 import { SharedFileHandles } from '../../cores/shared-file-handles.js';
 
 /**
@@ -141,12 +142,113 @@ class DuckDbAdapter implements DriverAdapter {
     this.shared.release(shared);
   }
 
-  async query<T = Record<string, unknown>>(handle: DuckHandle, sql: string, params: readonly unknown[]): Promise<T[]> {
+  async query<T = Record<string, unknown>>(
+    handle: DuckHandle,
+    sql: string,
+    params: readonly unknown[],
+    maxRows?: number
+  ): Promise<T[]> {
     if (EXPORT_DATABASE.test(sql)) ensureBackupDir(handle.backupDir);
+    if (maxRows !== undefined) {
+      // Run, not streamed: the statement is complete whatever is read of it.
+      const rows: T[] = [];
+      const result = await handle.conn.run(sql, params.length ? params : undefined);
+      for await (const chunk of result.yieldRowObjects()) {
+        for (const row of chunk) if (rows.length < maxRows) rows.push(coerceBigints(row) as T);
+        if (rows.length >= maxRows) break;
+      }
+      return rows;
+    }
     const reader = params.length
       ? await handle.conn.runAndReadAll(sql, params as unknown[])
       : await handle.conn.runAndReadAll(sql);
     return reader.getRowObjects().map(coerceBigints) as T[];
+  }
+
+  async *readBatches<T = Record<string, unknown>>(
+    handle: DuckHandle,
+    sql: string,
+    params: readonly unknown[],
+    options: BatchReadOptions
+  ): AsyncGenerator<T[]> {
+    if (options.maxRows !== undefined && options.maxRows <= options.batchSize) {
+      yield* sliceBatches(await this.query<T>(handle, sql, params, options.maxRows), options);
+      return;
+    }
+    if (EXPORT_DATABASE.test(sql)) ensureBackupDir(handle.backupDir);
+    const stream = await this.startStream(handle, sql, params);
+    try {
+      const result = stream?.result ?? (await handle.conn.run(sql, params.length ? params : undefined));
+      const { batchSize, maxRows = Infinity } = options;
+      let batch: T[] = [];
+      let kept = 0;
+      for await (const chunk of result.yieldRowObjects()) {
+        for (const row of chunk) {
+          if (kept >= maxRows) break;
+          kept += 1;
+          batch.push(coerceBigints(row) as T);
+          if (batch.length < batchSize) continue;
+          yield batch;
+          batch = [];
+        }
+        if (kept >= maxRows) break;
+      }
+      if (batch.length > 0) yield batch;
+    } finally {
+      if (stream?.close) stream.conn.closeSync();
+    }
+  }
+
+  /**
+   * Start a SELECT as a stream, or return undefined when the statement must
+   * run whole on `handle`: it writes, or it needs what only the shared
+   * connection has. The next statement on a connection ends its stream, so a
+   * shared one is never streamed on; another connection of the same instance
+   * reads instead, which does not see the shared one's temporary objects,
+   * variables, or what its open transaction has not committed.
+   */
+  private async startStream(
+    handle: DuckHandle,
+    sql: string,
+    params: readonly unknown[]
+  ): Promise<{ result: any; conn: any; close: boolean } | undefined> {
+    const close = !handle.sharedHandle;
+    let conn = handle.conn;
+    if (close) {
+      const before = await this.sessionState(handle);
+      // Outside a transaction every statement is one of its own, with a new id.
+      if (before.own > 0n || before.tx === (await this.sessionState(handle)).tx) return undefined;
+      conn = await handle.instance.connect();
+      try {
+        const schema = `"${before.schema.replace(/"/g, '""')}"`;
+        await conn.run(`SET schema=${sqlLiteral(schema)}`);
+      } catch {
+        conn.closeSync();
+        return undefined;
+      }
+    }
+    try {
+      const statement = await conn.prepare(sql);
+      if (statement.statementType === this.load().StatementType.SELECT) {
+        if (params.length) statement.bind(params);
+        return { result: await statement.stream(), conn, close };
+      }
+    } catch {
+      // Several statements, or an error: run whole, for its rows or its own message.
+    }
+    if (close) conn.closeSync();
+    return undefined;
+  }
+
+  private async sessionState(handle: DuckHandle): Promise<{ tx: unknown; schema: string; own: bigint }> {
+    const reader = await handle.conn.runAndReadAll(
+      `SELECT txid_current() AS tx, current_schema() AS schema,
+         (SELECT count(*) FROM duckdb_tables() WHERE temporary)
+         + (SELECT count(*) FROM duckdb_views() WHERE temporary AND NOT internal)
+         + (SELECT count(*) FROM duckdb_functions() WHERE database_name = 'temp')
+         + (SELECT count(*) FROM duckdb_variables()) AS own`
+    );
+    return reader.getRowObjects()[0];
   }
 
   async beginTransaction(handle: DuckHandle): Promise<void> {
@@ -164,6 +266,10 @@ class DuckDbAdapter implements DriverAdapter {
   async setCurrentSchema(handle: DuckHandle, schema: string): Promise<void> {
     // DuckDB is schema-aware; SET schema scopes unqualified names.
     if (schema) await handle.conn.run(`SET schema='${schema.replace(/'/g, "''")}'`);
+  }
+
+  closeFile(path: string): void {
+    this.shared.closeFile(path);
   }
 
   async closeAll(): Promise<void> {

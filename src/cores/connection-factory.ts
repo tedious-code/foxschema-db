@@ -5,6 +5,7 @@ import { getAdapter, ADAPTERS } from '../providers/adapter-registry.js';
 import { addonPackageFor } from '../plugins/addon-packages.js';
 import { dialectPlugin } from '../plugins/plugin-store.js';
 import { circuitKey, dbCircuitBreaker } from './circuit-breaker.js';
+import { sliceBatches, type BatchReadOptions } from './row-batches.js';
 import { noopLogger, safeTarget, type AppLogger } from './logger.js';
 
 /**
@@ -45,6 +46,37 @@ interface TransactionStateAdapter extends DriverAdapter {
 /** An adapter that keeps the driver's affected-row count of the last statement (cores/affected-rows.ts). */
 interface AffectedRowsAdapter extends DriverAdapter {
   affectedRows?(connection: unknown): number | undefined;
+}
+
+/**
+ * An adapter that can keep a large result out of memory. `maxRows` keeps only
+ * the first rows and never changes what the statement writes; an adapter that
+ * does not know it returns every row.
+ */
+interface PartialReadAdapter extends DriverAdapter {
+  query<T = Record<string, unknown>>(
+    connection: unknown,
+    sql: string,
+    params: readonly unknown[],
+    maxRows?: number
+  ): Promise<T[]>;
+  queryPositional?(
+    connection: unknown,
+    sql: string,
+    params: readonly unknown[],
+    maxRows?: number
+  ): Promise<PositionalRows>;
+  readBatches?<T = Record<string, unknown>>(
+    connection: unknown,
+    sql: string,
+    params: readonly unknown[],
+    options: BatchReadOptions
+  ): AsyncGenerator<T[]>;
+}
+
+/** SQLite and DuckDB, which keep a database file open between uses. */
+interface FileAdapter extends DriverAdapter {
+  closeFile?(path: string): void;
 }
 
 export class ConnectionFactory {
@@ -196,14 +228,45 @@ export class ConnectionFactory {
     }
   }
 
-  /** Query on an existing connection (used when loading a whole schema). */
+  /**
+   * Close the database file at `path` before deleting it. Left open, it keeps
+   * its disk space until the process ends, and Windows refuses the delete.
+   */
+  static closeFile(provider: string, path: string): void {
+    (getAdapter(provider) as FileAdapter).closeFile?.(path);
+  }
+
+  /**
+   * Query on an existing connection (used when loading a whole schema).
+   * With `maxRows`, SQLite and DuckDB return no more rows than that.
+   */
   static executeOnConnection<T = Record<string, unknown>>(
     provider: string,
     connection: any,
     sql: string,
-    params: readonly unknown[] = []
+    params: readonly unknown[] = [],
+    maxRows?: number
   ): Promise<T[]> {
-    return getAdapter(provider).query<T>(connection, sql, params);
+    const adapter: PartialReadAdapter = getAdapter(provider);
+    return adapter.query<T>(connection, sql, params, maxRows);
+  }
+
+  /**
+   * A result a batch at a time, for one too large to hold. SQLite, DuckDB,
+   * PostgreSQL and MySQL read it that way; for any other driver the result is
+   * read whole and then handed over in batches. Finish the read, or `return()`
+   * it, before using the connection for anything else.
+   */
+  static async *readBatches<T = Record<string, unknown>>(
+    provider: string,
+    connection: any,
+    sql: string,
+    params: readonly unknown[],
+    options: BatchReadOptions
+  ): AsyncGenerator<T[]> {
+    const adapter: PartialReadAdapter = getAdapter(provider);
+    if (adapter.readBatches) yield* adapter.readBatches<T>(connection, sql, params, options);
+    else yield* sliceBatches(await adapter.query<T>(connection, sql, params), options);
   }
 
   /**
@@ -211,15 +274,17 @@ export class ConnectionFactory {
    *
    * Null is a normal answer — Db2, Oracle, SQLite, DuckDB and ClickHouse keep
    * the name-keyed path — so callers fall back rather than failing.
+   * With `maxRows`, PostgreSQL and MySQL return no more rows than that.
    */
   static executePositional(
     provider: string,
     connection: any,
     sql: string,
-    params: readonly unknown[] = []
+    params: readonly unknown[] = [],
+    maxRows?: number
   ): Promise<PositionalRows> | null {
-    const adapter = getAdapter(provider);
+    const adapter: PartialReadAdapter = getAdapter(provider);
     if (typeof adapter.queryPositional !== 'function') return null;
-    return adapter.queryPositional(connection, sql, params);
+    return adapter.queryPositional(connection, sql, params, maxRows);
   }
 }

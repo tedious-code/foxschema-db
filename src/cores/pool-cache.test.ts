@@ -119,3 +119,65 @@ describe('BoundedPoolCache', () => {
     expect(dispose).not.toHaveBeenCalled();
   });
 });
+
+describe('BoundedPoolCache · acquire and release', () => {
+  type Client = { key: string };
+  const setup = (opts: { maxPools?: number; idleTtlMs?: number }) => {
+    const disposed: string[] = [];
+    const cache = new BoundedPoolCache<Client>((c) => void disposed.push(c.key), { idleTtlMs: 60_000, ...opts });
+    return { disposed, cache, get: (key: string) => cache.acquire(key, () => ({ key })) };
+  };
+
+  it('evicts an unused client before one in use, however old that is', async () => {
+    const { disposed, cache, get } = setup({ maxPools: 2 });
+    await get('held');
+    await cache.release(await get('free'));
+    await get('new');
+    expect(disposed).toEqual(['free']);
+  });
+
+  it('disposes an evicted client only when its last user lets go', async () => {
+    const { disposed, cache, get } = setup({ maxPools: 1 });
+    const first = await get('a');
+    expect(await get('a')).toBe(first);
+    await get('b');
+    expect(cache.size()).toBe(1);
+    await cache.release(first);
+    expect(disposed).toEqual([]);
+    await cache.release(first);
+    expect(disposed).toEqual(['a']);
+    await cache.release(first);
+    expect(disposed).toEqual(['a']);
+  });
+
+  it('does not take a client in use for an idle one', async () => {
+    const { disposed, cache, get } = setup({ idleTtlMs: 0 });
+    const held = await get('a');
+    await get('b');
+    expect(disposed).toEqual([]);
+    await cache.release(held);
+    await get('c');
+    expect(disposed).toEqual(['a']);
+  });
+
+  it('never hands out a client that was disposed while others were being made', async () => {
+    const cache = new BoundedPoolCache<{ disposed: boolean }>((c) => void (c.disposed = true), { maxPools: 1 });
+    const keys = ['a', 'b', 'a', 'c', 'd'];
+    const clients = await Promise.all(keys.map((key) => cache.acquire(key, async () => ({ disposed: false }))));
+    expect(clients.map((c) => c.disposed)).toEqual(keys.map(() => false));
+    for (const client of clients) await cache.release(client);
+    // Made at the same time, they were all let in; the next acquire puts that right.
+    const last = await cache.acquire('e', () => ({ disposed: false }));
+    expect(clients.every((c) => c.disposed)).toBe(true);
+    expect(last.disposed).toBe(false);
+  });
+
+  it('clear disposes held clients too, once', async () => {
+    const { disposed, cache, get } = setup({ maxPools: 1 });
+    const a = await get('a');
+    await get('b');
+    await cache.clear();
+    await cache.release(a);
+    expect(disposed.sort()).toEqual(['a', 'b']);
+  });
+});

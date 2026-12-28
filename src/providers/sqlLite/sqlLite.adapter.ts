@@ -1,7 +1,9 @@
+import { randomUUID } from 'node:crypto';
 import { assertSafeSqliteSql, type ConnectionOptions, type DriverAdapter } from '@foxschema/sql';
 import { requireDriver } from '../../cores/driver-loader.js';
 import { assertSafeEmbeddedDatabasePath } from '../../cores/embedded-db-guard.js';
 import { AffectedRowsLog } from '../../cores/affected-rows.js';
+import { sliceBatches, type BatchReadOptions } from '../../cores/row-batches.js';
 import { SharedFileHandles } from '../../cores/shared-file-handles.js';
 
 /**
@@ -76,7 +78,12 @@ class SqliteAdapter implements DriverAdapter {
     return db.inTransaction ? 'open' : 'idle';
   }
 
-  async query<T = Record<string, unknown>>(db: any, sql: string, params: readonly unknown[]): Promise<T[]> {
+  async query<T = Record<string, unknown>>(
+    db: any,
+    sql: string,
+    params: readonly unknown[],
+    maxRows?: number
+  ): Promise<T[]> {
     assertSafeSqliteSql(sql);
     const stmt = db.prepare(sql);
     // better-sqlite3 splits the API by statement kind: `.all()` throws
@@ -87,7 +94,64 @@ class SqliteAdapter implements DriverAdapter {
       return [] as T[];
     }
     this.affected.record(db, undefined);
-    return stmt.all(...params) as T[];
+    if (maxRows === undefined) return stmt.all(...params) as T[];
+    // SQLite makes all of a statement's changes before it returns the first
+    // row, so stopping here still leaves a RETURNING statement complete.
+    const rows: T[] = [];
+    for (const row of stmt.iterate(...params)) {
+      if (rows.push(row as T) >= maxRows) break;
+    }
+    return rows;
+  }
+
+  /**
+   * A cursor left open between batches would refuse every other statement on
+   * this handle, and keep writers out of the file for as long as the reader
+   * takes. So SQLite copies the result into a temporary table first, which it
+   * keeps in a file of its own, and the batches are read from there.
+   */
+  async *readBatches<T = Record<string, unknown>>(
+    db: any,
+    sql: string,
+    params: readonly unknown[],
+    options: BatchReadOptions
+  ): AsyncGenerator<T[]> {
+    assertSafeSqliteSql(sql);
+    const { batchSize, maxRows = Infinity } = options;
+    const stmt = db.prepare(sql);
+    if (maxRows <= batchSize || !stmt.reader || !stmt.readonly) {
+      yield* sliceBatches(await this.query<T>(db, sql, params, options.maxRows), options);
+      return;
+    }
+    const names: string[] = stmt.columns().map((column: { name: string }) => column.name);
+    const table = `temp."fox_read_${randomUUID()}"`;
+    // Columns with no type, so every value is stored exactly as it was read.
+    const columns = names.map((_, i) => `c${i}`).join(', ');
+    try {
+      let copied = true;
+      try {
+        db.exec(`CREATE TABLE ${table} (${columns})`);
+        db.prepare(`INSERT INTO ${table} ${sql}`).run(...params);
+      } catch {
+        // Not a query an INSERT can take (PRAGMA, EXPLAIN), or one that fails:
+        // run it as it is, for its rows or its own error.
+        copied = false;
+      }
+      if (!copied) {
+        yield* sliceBatches(await this.query<T>(db, sql, params), options);
+        return;
+      }
+      this.affected.record(db, undefined);
+      const page = db.prepare(`SELECT * FROM ${table} WHERE rowid > ? ORDER BY rowid LIMIT ?`).raw();
+      for (let at = 0; at < maxRows; at += batchSize) {
+        const rows: unknown[][] = page.all(at, Math.min(batchSize, maxRows - at));
+        if (rows.length === 0) return;
+        yield rows.map((row) => Object.fromEntries(names.map((name, i) => [name, row[i]]))) as T[];
+        if (rows.length < batchSize) return;
+      }
+    } finally {
+      if (db.open) db.exec(`DROP TABLE IF EXISTS ${table}`);
+    }
   }
 
   /** better-sqlite3's `changes` of the last write on this handle (cores/affected-rows.ts). */
@@ -109,6 +173,10 @@ class SqliteAdapter implements DriverAdapter {
 
   async setCurrentSchema(_db: any, _schema: string): Promise<void> {
     // SQLite has no schema namespaces within a single file — no-op.
+  }
+
+  closeFile(path: string): void {
+    this.shared.closeFile(path);
   }
 
   async closeAll(): Promise<void> {

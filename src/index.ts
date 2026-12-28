@@ -43,8 +43,12 @@ export {
   credentialedCacheKey,
 } from './cores/pool-cache.js';
 
+export { sliceBatches, type BatchReadOptions } from './cores/row-batches.js';
+
 // Provider/adapter registries
 export { getAdapter, ADAPTERS } from './providers/adapter-registry.js';
+export { readPgBatches } from './providers/postgres/postgres.adapter.js';
+export { readMysqlBatches } from './providers/mysql/mysql.adapter.js';
 export { mysqlConnectError, mysqlKeyRetrieval, type MysqlTarget } from './providers/mysql/mysql.key-retrieval.js';
 export { getRegisteredProvider, PROVIDERS } from './providers/provider-registry.js';
 // Add-on dialects (Db2 lives in @foxschema/db-db2).

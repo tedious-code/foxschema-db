@@ -5,6 +5,7 @@ import { guardClientErrors, guardPoolErrors } from '../../cores/pool-error-guard
 import { connectTimeoutMs } from '../../cores/timeouts.js';
 import { requireDriver } from '../../cores/driver-loader.js';
 import { AffectedRowsLog } from '../../cores/affected-rows.js';
+import { batchesOfRowEvents, type BatchReadOptions } from '../../cores/row-batches.js';
 
 /** What a pg client's last ReadyForQuery said about its transaction. */
 export function pgTransactionState(connection: any): 'idle' | 'open' | 'failed' | 'unknown' {
@@ -38,6 +39,39 @@ export function pgTypesKeepingZonelessText(pg: any): { getTypeParser(oid: number
 export function pgRowCount(result: any): number | undefined {
   const last = Array.isArray(result) ? result[result.length - 1] : result;
   return typeof last?.rowCount === 'number' ? last.rowCount : undefined;
+}
+
+/**
+ * One statement on a pg client, a batch of rows at a time. `config` is pg's
+ * own query config (`text`, `values`, `types`, `rowMode`). `onResult` gets
+ * pg's result, without its rows, when the statement ends.
+ */
+export function readPgBatches<T>(
+  client: any,
+  config: Record<string, unknown>,
+  options: BatchReadOptions,
+  onResult?: (result: any) => void
+): AsyncGenerator<T[]> {
+  const socket = client.connection.stream;
+  return batchesOfRowEvents<T>(
+    {
+      start(row, end) {
+        // With a `row` listener and no callback, pg keeps no rows itself.
+        const { Query } = requireDriver('pg', 'postgres');
+        const query = new Query(config);
+        query.on('row', row);
+        query.on('error', (error: unknown) => end(error));
+        query.on('end', (result: any) => {
+          onResult?.(result);
+          end();
+        });
+        client.query(query);
+      },
+      pause: () => socket.pause(),
+      resume: () => socket.resume(),
+    },
+    options
+  );
 }
 
 /** node-postgres (pg) adapter — connection pooling via pg.Pool. */
@@ -127,6 +161,17 @@ class PostgresAdapter implements DriverAdapter {
     return result.rows as T[];
   }
 
+  readBatches<T = Record<string, unknown>>(
+    connection: any,
+    sql: string,
+    params: readonly unknown[],
+    options: BatchReadOptions
+  ): AsyncGenerator<T[]> {
+    return readPgBatches<T>(connection, { text: sql, values: params }, options, (result) =>
+      this.affected.record(connection, pgRowCount(result))
+    );
+  }
+
   /** pg's `rowCount` of the last statement on this client (cores/affected-rows.ts). */
   affectedRows(connection: any): number | undefined {
     return this.affected.read(connection);
@@ -137,12 +182,17 @@ class PostgresAdapter implements DriverAdapter {
    * with two `id` columns keeps both. The default object mode cannot: the row
    * object has one `id` key and the earlier column is lost.
    */
-  async queryPositional(connection: any, sql: string, params: readonly unknown[]) {
-    const result = await connection.query({
-      text: sql,
-      values: params as unknown[],
-      rowMode: 'array',
-    });
+  async queryPositional(connection: any, sql: string, params: readonly unknown[], maxRows?: number) {
+    const config = { text: sql, values: params as unknown[], rowMode: 'array' };
+    if (maxRows !== undefined) {
+      let result: any;
+      let rows: unknown[][] = [];
+      const batches = readPgBatches<unknown[]>(connection, config, { batchSize: maxRows, maxRows }, (r) => (result = r));
+      for await (const batch of batches) rows = rows.concat(batch);
+      this.affected.record(connection, pgRowCount(result));
+      return { columns: (result?.fields ?? []).map((f: { name: string }) => f.name), rows };
+    }
+    const result = await connection.query(config);
     this.affected.record(connection, pgRowCount(result));
     return {
       columns: (result.fields ?? []).map((f: { name: string }) => f.name),

@@ -8,13 +8,14 @@
  * handle. Both adapters run the same cases here, against real files.
  */
 import { createRequire } from 'node:module';
-import { copyFileSync, existsSync, mkdtempSync, renameSync, rmSync, utimesSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdtempSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DriverAdapter } from '@foxschema/sql';
 import { duckDbAdapter } from '../providers/duckDb/duckdb.adapter.js';
 import { sqliteAdapter } from '../providers/sqlLite/sqlLite.adapter.js';
+import { SharedFileHandles } from './shared-file-handles.js';
 
 const require = createRequire(import.meta.url);
 const dir = mkdtempSync(join(tmpdir(), 'fox-shared-file-handles-'));
@@ -189,4 +190,101 @@ describe('handles that depend on each other', () => {
     expect(await adapter.query(second, 'SELECT * FROM kept', [])).toEqual([]);
     await adapter.release(second);
   });
+});
+
+describe('a handle nobody uses', () => {
+  const MINUTE = 60 * 1000;
+  type Handle = { path: string; closed: boolean; busy?: boolean };
+  let handles: SharedFileHandles<Handle>;
+  let n = 0;
+  const newFile = () => {
+    const path = join(dir, `idle-${++n}.db`);
+    writeFileSync(path, 'x');
+    return path;
+  };
+  const once = async (path: string) => {
+    const handle = await handles.acquire(path);
+    handles.release(handle);
+    return handle;
+  };
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    handles = new SharedFileHandles<Handle>({
+      open: (path) => ({ path, closed: false }),
+      close: (handle) => void (handle.closed = true),
+      inTransaction: (handle) => handle.busy === true,
+    });
+  });
+  afterEach(async () => {
+    await handles.closeAll();
+    vi.useRealTimers();
+  });
+
+  it('is closed after ten minutes, counted from its last use', async () => {
+    const path = newFile();
+    const handle = await once(path);
+    vi.advanceTimersByTime(8 * MINUTE);
+    expect(await once(path)).toBe(handle);
+    vi.advanceTimersByTime(8 * MINUTE);
+    expect(handle.closed).toBe(false);
+    vi.advanceTimersByTime(3 * MINUTE);
+    expect(handle.closed).toBe(true);
+    // Opened again when it is next wanted, and nothing keeps ticking until then.
+    expect((await once(path)).closed).toBe(false);
+    vi.advanceTimersByTime(12 * MINUTE);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('is closed within a minute or so once its file is gone', async () => {
+    const path = newFile();
+    const handle = await once(path);
+    rmSync(path);
+    vi.advanceTimersByTime(MINUTE);
+    expect(handle.closed).toBe(true);
+  });
+
+  it('stays open while it is used, in a transaction, or an in-memory database', async () => {
+    const used = await handles.acquire(newFile());
+    const busy = await once(newFile());
+    busy.busy = true;
+    const memory = await once(':memory:');
+    vi.advanceTimersByTime(60 * MINUTE);
+    expect([used.closed, busy.closed, memory.closed]).toEqual([false, false, false]);
+    handles.release(used);
+    vi.advanceTimersByTime(11 * MINUTE);
+    expect(used.closed).toBe(true);
+  });
+
+  it('does not let a path whose file has gone be opened, after the handle was closed too', async () => {
+    const path = newFile();
+    await once(path);
+    vi.advanceTimersByTime(12 * MINUTE);
+    rmSync(path);
+    await expect(handles.acquire(path)).rejects.toThrow(/no longer exists/);
+    writeFileSync(path, 'back');
+    expect((await once(path)).closed).toBe(false);
+  });
+
+  it('is closed on request, or when its last user is done', async () => {
+    const path = newFile();
+    const idle = await once(path);
+    handles.closeFile(path);
+    expect(idle.closed).toBe(true);
+    const used = await handles.acquire(path);
+    handles.closeFile(path);
+    expect(used.closed).toBe(false);
+    handles.release(used);
+    expect(used.closed).toBe(true);
+  });
+});
+
+it('duckdb does not create a database where a closed one was deleted', async () => {
+  const live = join(dir, 'duckdb-closed-then-deleted.db');
+  await duckDbFile(live, 'old');
+  await duckDbAdapter.release(await duckDbAdapter.acquire(live, {}, true));
+  duckDbAdapter.closeFile(live);
+  rmSync(live);
+  await expect(duckDbAdapter.acquire(live, {}, true)).rejects.toThrow(/no longer exists/);
+  expect(existsSync(live)).toBe(false);
 });
