@@ -7,6 +7,7 @@ import {
 import { connectTimeoutSeconds } from '../../cores/timeouts.js';
 import { driverRequire, requireDriver } from '../../cores/driver-loader.js';
 import { AffectedRowsLog } from '../../cores/affected-rows.js';
+import { exactNumberFromText } from '../../cores/exact-integers.js';
 
 /**
  * `inTransaction` is set by beginTransaction and cleared by commit/rollback.
@@ -86,7 +87,8 @@ class OracleAdapter implements DriverAdapter {
   }
 
   /**
-   * Read DATE and TIMESTAMP as wall-clock text (`wallClockText`). Zoned
+   * Read a NUMBER past 2^53 as its digits (`exactNumberFromText`), and DATE
+   * and TIMESTAMP as wall-clock text (`wallClockText`). Zoned
    * timestamps are instants and stay Dates, which serialise correctly in UTC.
    * Per statement: fetchAsString cannot do it — thin mode ignores the session
    * format and returns `Date.toString()`.
@@ -96,7 +98,8 @@ class OracleAdapter implements DriverAdapter {
    * TO_TIMESTAMP in the grid and data migrate, rowDml `boundValue`).
    */
   private fetchTypeHandler(oracledb: any) {
-    return (meta: { dbType: unknown }) => {
+    return (meta: { dbType: unknown }): { type?: unknown; converter: (value: any) => unknown } | undefined => {
+      if (meta.dbType === oracledb.DB_TYPE_NUMBER) return { type: oracledb.STRING, converter: exactNumberFromText };
       if (meta.dbType === oracledb.DB_TYPE_DATE) return { converter: (v: Date | null) => wallClockText(v, false) };
       if (meta.dbType === oracledb.DB_TYPE_TIMESTAMP) return { converter: (v: Date | null) => wallClockText(v, true) };
       return undefined;
@@ -159,21 +162,47 @@ class OracleAdapter implements DriverAdapter {
     } catch { /* ignore */ }
   }
 
-  async query<T = Record<string, unknown>>(handle: OracleHandle, sql: string, params: readonly unknown[]): Promise<T[]> {
-    const conn: any = handle._type === 'pool' ? handle.conn : handle.conn;
+  async query<T = Record<string, unknown>>(
+    handle: OracleHandle,
+    sql: string,
+    params: readonly unknown[],
+    maxRows?: number
+  ): Promise<T[]> {
+    const result = await this.execute(handle, sql, params, this.load().OUT_FORMAT_OBJECT, maxRows);
+    return (result.rows ?? []) as T[];
+  }
+
+  /** Rows as arrays, so a join of two tables with an `id` each keeps both. */
+  async queryPositional(handle: OracleHandle, sql: string, params: readonly unknown[], maxRows?: number) {
+    const result = await this.execute(handle, sql, params, this.load().OUT_FORMAT_ARRAY, maxRows);
+    return {
+      columns: ((result.metaData ?? []) as { name: string }[]).map((column) => column.name),
+      rows: (result.rows ?? []) as unknown[][],
+    };
+  }
+
+  /** With `maxRows` the driver stops fetching there and closes the cursor. */
+  private async execute(
+    handle: OracleHandle,
+    sql: string,
+    params: readonly unknown[],
+    outFormat: unknown,
+    maxRows = 0
+  ): Promise<any> {
     // node-oracledb defaults autoCommit to false, and release() closes the
     // connection, which rolls back. Without this every write made outside an
     // explicit transaction (editor, grid Save, Data Peek) reported success and
     // was then lost. Inside beginTransaction … commit/rollback the caller
     // decides, so the statement must not commit itself.
     const oracledb = this.load();
-    const result = await conn.execute(sql, params as any[], {
-      outFormat: oracledb.OUT_FORMAT_OBJECT,
+    const result = await handle.conn.execute(sql, params as any[], {
+      outFormat,
+      maxRows,
       autoCommit: !handle.inTransaction,
       fetchTypeHandler: this.fetchTypeHandler(oracledb),
     });
     this.affected.record(handle, result.rowsAffected);
-    return (result.rows ?? []) as T[];
+    return result;
   }
 
   /** oracledb's `rowsAffected` of the last DML on this handle (cores/affected-rows.ts). */

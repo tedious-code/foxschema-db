@@ -214,3 +214,22 @@ describe('oracle adapter · the hour daylight saving skips', () => {
     expect(() => { keepStoredFields(undefined); keepStoredFields({}); }).not.toThrow();
   });
 });
+
+describe('oracle adapter · rows', () => {
+  afterEach(() => {
+    (oracleAdapter as any).driver = undefined;
+  });
+
+  it('reads NUMBER as text, keeps two columns of one name, and stops at maxRows', async () => {
+    const execute = vi.fn(async (_sql: string, _params: unknown[], _options: any) => ({ metaData: [{ name: 'ID' }, { name: 'ID_1' }], rows: [[1, 2]] }));
+    (oracleAdapter as any).driver = { OUT_FORMAT_ARRAY: 4001, DB_TYPE_NUMBER: 'number', STRING: 'string' };
+    const read = await oracleAdapter.queryPositional({ _type: 'tx', conn: { execute } } as any, 'SELECT a.id, b.id FROM a, b', [], 51);
+    expect(read).toEqual({ columns: ['ID', 'ID_1'], rows: [[1, 2]] });
+    const options = execute.mock.calls[0]![2];
+    expect(options).toMatchObject({ outFormat: 4001, maxRows: 51 });
+    const handler = options.fetchTypeHandler({ dbType: 'number' });
+    expect(handler.type).toBe('string');
+    expect(handler.converter('9007199254740993')).toBe('9007199254740993');
+    expect(handler.converter('42')).toBe(42);
+  });
+});

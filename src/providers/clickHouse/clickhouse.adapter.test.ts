@@ -17,7 +17,7 @@
  * path, so a statement that returns rows today cannot start silently returning
  * none.
  */
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { clickHouseAdapter } from './clickhouse.adapter.js';
 
 /** Records which client method each statement was sent through. */
@@ -101,6 +101,21 @@ describe('statements that return rows', () => {
     const { queried, commanded } = await run('DESC demo.t');
     expect(queried).toEqual(['DESC demo.t']);
     expect(commanded).toEqual([]);
+  });
+});
+
+describe('rows as arrays', () => {
+  const read = async (sql: string, answer: unknown[][]) => {
+    const query = vi.fn(async (_request: { query: string; format: string }) => ({ json: async () => answer }));
+    return { query, result: await clickHouseAdapter.queryPositional({ query, command: async () => undefined }, sql, []) };
+  };
+
+  it('keeps two columns of one name, and the names of an empty result', async () => {
+    const { query, result } = await read('SELECT a.id, b.id FROM a, b', [['id', 'b.id'], [1, 2]]);
+    expect(result).toEqual({ columns: ['id', 'b.id'], rows: [[1, 2]] });
+    expect(query.mock.calls[0]![0].format).toBe('JSONCompactEachRowWithNames');
+    expect((await read('SELECT id FROM t', [['id']])).result).toEqual({ columns: ['id'], rows: [] });
+    expect((await read('CREATE TABLE t (id Int8) ENGINE = Memory', [])).result).toEqual({ columns: [], rows: [] });
   });
 });
 

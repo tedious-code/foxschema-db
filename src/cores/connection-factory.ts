@@ -272,9 +272,9 @@ export class ConnectionFactory {
   /**
    * Rows with every column intact, or null when this driver cannot do it.
    *
-   * Null is a normal answer — Db2, Oracle, SQLite, DuckDB and ClickHouse keep
-   * the name-keyed path — so callers fall back rather than failing.
-   * With `maxRows`, PostgreSQL and MySQL return no more rows than that.
+   * Null is a normal answer (Redis and MongoDB keep the name-keyed path), so
+   * callers fall back rather than failing. With `maxRows`, every driver but
+   * SQL Server, Redshift and ClickHouse returns no more rows than that.
    */
   static executePositional(
     provider: string,

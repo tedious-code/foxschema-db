@@ -174,6 +174,8 @@ class MysqlAdapter implements DriverAdapter {
     // a JS Date in the API server's local time, which the editor serialised in
     // UTC — `2024-01-15` read as `2024-01-15T07:00:00.000Z` on a UTC-7 server —
     // and a grid Save or data migrate could not write that back.
+    // `supportBigNumbers`: a BIGINT past 2^53 comes back as its digits, not
+    // rounded; every smaller one stays a number.
     // Dedicated connection for transactions (migrations) so BEGIN/COMMIT isn't
     // interleaved with other pooled work; pooled connections for reads.
     if (!pooled) {
@@ -184,6 +186,7 @@ class MysqlAdapter implements DriverAdapter {
         connectTimeout: connectTimeoutMs(options, 10_000),
         multipleStatements: false,
         dateStrings: true,
+        supportBigNumbers: true,
       });
       // Tag so release() knows to fully close it instead of returning to a pool.
       conn.__dedicated = true;
@@ -209,6 +212,7 @@ class MysqlAdapter implements DriverAdapter {
           waitForConnections: true,
           multipleStatements: false,
           dateStrings: true,
+          supportBigNumbers: true,
         }),
         'mysql'
       )

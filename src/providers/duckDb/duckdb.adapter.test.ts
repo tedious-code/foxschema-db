@@ -7,7 +7,8 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
-import { coerceDriverBigint, duckDbAdapter } from './duckdb.adapter.js';
+import { coerceDriverBigint } from '../../cores/exact-integers.js';
+import { duckDbAdapter } from './duckdb.adapter.js';
 
 describe('coerceDriverBigint', () => {
   it('keeps safe integers as numbers', () => {
@@ -144,6 +145,18 @@ describe('duckDbAdapter dedicated connections', () => {
   afterAll(async () => {
     await duckDbAdapter.closeAll();
     rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('reads rows as arrays, with both columns of one name and the digits of a big integer', async () => {
+    const db = await duckDbAdapter.acquire(dbFile, {}, true);
+    const sql = 'SELECT i AS id, 9007199254740993 AS id FROM range(5000) r(i)';
+    const all = await duckDbAdapter.queryPositional(db, sql, []);
+    expect(all.columns).toEqual(['id', 'id']);
+    expect(all.rows).toHaveLength(5000);
+    expect(all.rows[1]).toEqual([1, '9007199254740993']);
+    expect((await duckDbAdapter.queryPositional(db, sql, [], 3)).rows).toHaveLength(3);
+    expect(await duckDbAdapter.queryPositional(db, 'CREATE TEMP TABLE none (id INT)', [])).toEqual({ columns: [], rows: [] });
+    expect((await duckDbAdapter.queryPositional(db, 'SELECT 1 AS a WHERE false', [])).columns).toEqual(['a']);
   });
 
   it('keeps a transaction on the dedicated connection out of the shared one', async () => {

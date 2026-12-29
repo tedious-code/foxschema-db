@@ -3,6 +3,7 @@ import { assertSafeSqliteSql, type ConnectionOptions, type DriverAdapter } from 
 import { requireDriver } from '../../cores/driver-loader.js';
 import { assertSafeEmbeddedDatabasePath } from '../../cores/embedded-db-guard.js';
 import { AffectedRowsLog } from '../../cores/affected-rows.js';
+import { coerceBigints } from '../../cores/exact-integers.js';
 import { sliceBatches, type BatchReadOptions } from '../../cores/row-batches.js';
 import { SharedFileHandles } from '../../cores/shared-file-handles.js';
 
@@ -94,12 +95,31 @@ class SqliteAdapter implements DriverAdapter {
       return [] as T[];
     }
     this.affected.record(db, undefined);
-    if (maxRows === undefined) return stmt.all(...params) as T[];
-    // SQLite makes all of a statement's changes before it returns the first
-    // row, so stopping here still leaves a RETURNING statement complete.
+    return this.rows<object>(stmt, params, maxRows) as T[];
+  }
+
+  /** Rows as arrays, so a join of two tables with an `id` each keeps both. */
+  async queryPositional(db: any, sql: string, params: readonly unknown[], maxRows?: number) {
+    assertSafeSqliteSql(sql);
+    const stmt = db.prepare(sql);
+    if (!stmt.reader) {
+      this.affected.record(db, stmt.run(...params)?.changes);
+      return { columns: [], rows: [] };
+    }
+    this.affected.record(db, undefined);
+    const columns = stmt.columns().map((column: { name: string }) => column.name) as string[];
+    return { columns, rows: this.rows<unknown[]>(stmt.raw(), params, maxRows) };
+  }
+
+  /**
+   * SQLite makes all of a statement's changes before it returns the first row,
+   * so stopping at `maxRows` still leaves a RETURNING statement complete.
+   */
+  private rows<T extends object>(stmt: any, params: readonly unknown[], maxRows = Infinity): T[] {
     const rows: T[] = [];
-    for (const row of stmt.iterate(...params)) {
-      if (rows.push(row as T) >= maxRows) break;
+    // Read integers as bigint, or the driver rounds one past 2^53.
+    for (const row of stmt.safeIntegers(true).iterate(...params)) {
+      if (rows.push(coerceBigints(row as T)) >= maxRows) break;
     }
     return rows;
   }
@@ -142,11 +162,11 @@ class SqliteAdapter implements DriverAdapter {
         return;
       }
       this.affected.record(db, undefined);
-      const page = db.prepare(`SELECT * FROM ${table} WHERE rowid > ? ORDER BY rowid LIMIT ?`).raw();
+      const page = db.prepare(`SELECT * FROM ${table} WHERE rowid > ? ORDER BY rowid LIMIT ?`).raw().safeIntegers(true);
       for (let at = 0; at < maxRows; at += batchSize) {
         const rows: unknown[][] = page.all(at, Math.min(batchSize, maxRows - at));
         if (rows.length === 0) return;
-        yield rows.map((row) => Object.fromEntries(names.map((name, i) => [name, row[i]]))) as T[];
+        yield rows.map((row) => coerceBigints(Object.fromEntries(names.map((name, i) => [name, row[i]])))) as T[];
         if (rows.length < batchSize) return;
       }
     } finally {
