@@ -197,7 +197,7 @@ describe('mysql adapter · dates and times are the engine text', () => {
     vi.restoreAllMocks();
   });
 
-  it('asks mysql2 for date strings on pooled and dedicated connections', async () => {
+  it('asks mysql2 for date strings and exact big integers on pooled and dedicated connections', async () => {
     const configs: Record<string, unknown>[] = [];
     const conn = fakeConnection({});
     const driver = {
@@ -215,7 +215,7 @@ describe('mysql adapter · dates and times are the engine text', () => {
     await mysqlAdapter.acquire(cs, {}, true);
     await mysqlAdapter.acquire(cs, {}, false);
     expect(configs).toHaveLength(2);
-    for (const config of configs) expect(config).toMatchObject({ dateStrings: true });
+    for (const config of configs) expect(config).toMatchObject({ dateStrings: true, supportBigNumbers: true });
   });
 });
 

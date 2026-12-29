@@ -50,3 +50,17 @@ describe('sqliteAdapter dedicated handles', () => {
     await expect(sqliteAdapter.query(shared, 'SELECT count(*) AS n FROM t', [])).resolves.toEqual([{ n: 0 }]);
   });
 });
+
+describe('sqliteAdapter rows', () => {
+  const sql = 'SELECT 1 AS id, 9007199254740993 AS id, 1.5 UNION ALL SELECT 2, 3, 4';
+
+  it('keeps two columns of one name and the digits of a big integer', async () => {
+    const db = await sqliteAdapter.acquire(dbPath, {}, true);
+    const read = await sqliteAdapter.queryPositional(db, sql, []);
+    expect(read).toEqual({ columns: ['id', 'id', '1.5'], rows: [[1, '9007199254740993', 1.5], [2, 3, 4]] });
+    expect((await sqliteAdapter.queryPositional(db, sql, [], 1)).rows).toHaveLength(1);
+    expect(await sqliteAdapter.query(db, 'SELECT 9007199254740993 AS id', [])).toEqual([{ id: '9007199254740993' }]);
+    // A row left unread would keep the handle busy.
+    expect(await sqliteAdapter.queryPositional(db, 'DELETE FROM t', [])).toEqual({ columns: [], rows: [] });
+  });
+});

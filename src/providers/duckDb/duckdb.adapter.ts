@@ -1,6 +1,7 @@
 import { mkdirSync } from 'node:fs';
 import { resolve, sep } from 'node:path';
 import { type ConnectionOptions, type DriverAdapter } from '@foxschema/sql';
+import { coerceBigints } from '../../cores/exact-integers.js';
 import { requireDriver } from '../../cores/driver-loader.js';
 import { assertSafeEmbeddedDatabasePath } from '../../cores/embedded-db-guard.js';
 import { sliceBatches, type BatchReadOptions } from '../../cores/row-batches.js';
@@ -15,6 +16,9 @@ import { SharedFileHandles } from '../../cores/shared-file-handles.js';
 export function duckDbBackupDir(): string {
   return resolve(process.env.FOX_DUCKDB_BACKUP_DIR || 'backups');
 }
+
+/** `ResultType.QUERY_RESULT` of the driver, which is loaded only when a connection opens. */
+const QUERY_RESULT = 3;
 
 /** The statement the Backup panel runs: `EXPORT DATABASE '<folder>/<name>' …`. */
 const EXPORT_DATABASE = /^\s*EXPORT\s+DATABASE\b/i;
@@ -154,7 +158,7 @@ class DuckDbAdapter implements DriverAdapter {
       const rows: T[] = [];
       const result = await handle.conn.run(sql, params.length ? params : undefined);
       for await (const chunk of result.yieldRowObjects()) {
-        for (const row of chunk) if (rows.length < maxRows) rows.push(coerceBigints(row) as T);
+        for (const row of chunk) if (rows.length < maxRows) rows.push(coerceBigints(row as object) as T);
         if (rows.length >= maxRows) break;
       }
       return rows;
@@ -163,6 +167,21 @@ class DuckDbAdapter implements DriverAdapter {
       ? await handle.conn.runAndReadAll(sql, params as unknown[])
       : await handle.conn.runAndReadAll(sql);
     return reader.getRowObjects().map(coerceBigints) as T[];
+  }
+
+  /** Rows as arrays, so a join of two tables with an `id` each keeps both. */
+  async queryPositional(handle: DuckHandle, sql: string, params: readonly unknown[], maxRows = Infinity) {
+    if (EXPORT_DATABASE.test(sql)) ensureBackupDir(handle.backupDir);
+    // Run, not streamed: the statement is complete whatever is read of it.
+    const result = await handle.conn.run(sql, params.length ? params : undefined);
+    const rows: unknown[][] = [];
+    for await (const chunk of result.yieldRows()) {
+      for (const row of chunk as unknown[][]) if (rows.length < maxRows) rows.push(coerceBigints(row));
+      if (rows.length >= maxRows) break;
+    }
+    // DDL names a column too ("Success") but has no rows to put under it.
+    const isQuery = result.returnType === QUERY_RESULT;
+    return { columns: isQuery || rows.length > 0 ? (result.columnNames() as string[]) : [], rows };
   }
 
   async *readBatches<T = Record<string, unknown>>(
@@ -186,7 +205,7 @@ class DuckDbAdapter implements DriverAdapter {
         for (const row of chunk) {
           if (kept >= maxRows) break;
           kept += 1;
-          batch.push(coerceBigints(row) as T);
+          batch.push(coerceBigints(row as object) as T);
           if (batch.length < batchSize) continue;
           yield batch;
           batch = [];
@@ -275,30 +294,6 @@ class DuckDbAdapter implements DriverAdapter {
   async closeAll(): Promise<void> {
     await this.shared.closeAll();
   }
-}
-
-/**
- * Coerce driver bigint for JSON / grid use.
- * Safe integers stay numbers (introspection + small PKs). Values beyond
- * Number.MAX_SAFE_INTEGER stay digit strings so Peek / result-grid
- * UPDATE/DELETE WHERE clauses are not silently rounded to the wrong key.
- */
-export function coerceDriverBigint(v: bigint): number | string {
-  const asNumber = Number(v);
-  return Number.isSafeInteger(asNumber) ? asNumber : v.toString();
-}
-
-/** Shallow-coerce bigint values in a row object for callers that expect JSON-ish cells. */
-function coerceBigints(row: Record<string, unknown>): Record<string, unknown> {
-  let hasBig = false;
-  for (const k in row) if (typeof row[k] === 'bigint') { hasBig = true; break; }
-  if (!hasBig) return row;
-  const out: Record<string, unknown> = {};
-  for (const k in row) {
-    const v = row[k];
-    out[k] = typeof v === 'bigint' ? coerceDriverBigint(v) : v;
-  }
-  return out;
 }
 
 export const duckDbAdapter = new DuckDbAdapter();

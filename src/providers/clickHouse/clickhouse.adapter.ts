@@ -89,6 +89,19 @@ class ClickHouseAdapter implements DriverAdapter {
   }
 
   async query<T = Record<string, unknown>>(client: any, sql: string, params: readonly unknown[]): Promise<T[]> {
+    const result = await this.run(client, sql, params, 'JSONEachRow');
+    return result ? result.json() : [];
+  }
+
+  /** Rows as arrays, so a join of two tables with an `id` each keeps both. The first one is the names. */
+  async queryPositional(client: any, sql: string, params: readonly unknown[]) {
+    const result = await this.run(client, sql, params, 'JSONCompactEachRowWithNames');
+    const [columns = [], ...rows]: unknown[][] = result ? await result.json() : [];
+    return { columns: columns as string[], rows };
+  }
+
+  /** The statement's result in `format`, or null for one that returns none. */
+  private async run(client: any, sql: string, params: readonly unknown[], format: string): Promise<any> {
     // Replace $N positional placeholders with quoted values (catalog queries only; no user data).
     let finalSql = sql;
     if (params.length > 0) {
@@ -101,10 +114,9 @@ class ClickHouseAdapter implements DriverAdapter {
     }
     if (NO_RESULT_SET.test(leadingVerbOf(finalSql))) {
       await client.command({ query: finalSql });
-      return [] as T[];
+      return null;
     }
-    const result = await client.query({ query: finalSql, format: 'JSONEachRow' });
-    return result.json() as Promise<T[]>;
+    return client.query({ query: finalSql, format });
   }
 
   async beginTransaction(_client: any): Promise<void> {
