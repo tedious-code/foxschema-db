@@ -6,6 +6,8 @@
  * SQL Server and Azure SQL share one adapter class. What must still differ is
  * the dialect each registers under and Azure's encryption-on default.
  */
+import { ReadBudget } from '../../cores/read-budget.js';
+import { EventEmitter } from 'node:events';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { sqlServerAdapter } from './sqlserver.adapter.js';
 import { azureSqlAdapter } from '../azureSql/azuresql.adapter.js';
@@ -447,5 +449,35 @@ describe('MssqlAdapter zoneless dates and times as text', () => {
     const result = await sqlServerAdapter.queryPositional({ _type: 'pool', pool: {} } as never, 'SELECT …', []);
     expect(result.rows[0]!.slice(0, 7)).toEqual(expected);
     expect(result.rows[0]![7]).toBeInstanceOf(Date);
+  });
+
+  it('with a size limit, takes rows as they arrive, of the first result only, and reports the last error', async () => {
+    let failures: Error[] = [];
+    class Request extends EventEmitter {
+      stream = false;
+      input() {}
+      query = async () => {
+        expect(this.stream).toBe(true);
+        this.emit('recordset', meta);
+        for (let i = 0; i < 5; i += 1) this.emit('row', values());
+        this.emit('recordset', [{ name: 'other' }]);
+        this.emit('row', ['other']);
+        for (const failure of failures) this.emit('error', failure);
+        return { rowsAffected: [5] };
+      };
+    }
+    vi.spyOn(sqlServerAdapter as never as { load: () => unknown }, 'load').mockReturnValue({ Request });
+    const read = (budget: ReadBudget) =>
+      sqlServerAdapter.queryPositional({ _type: 'pool', pool: {} } as never, 'SELECT …', [], undefined, budget);
+
+    const all = await read(new ReadBudget(1e6));
+    expect(all.columns).toEqual(meta.map((m) => m.name));
+    expect(all.rows).toHaveLength(5);
+    expect(all.rows[4]!.slice(0, 7)).toEqual(expected);
+    const small = new ReadBudget(250);
+    expect((await read(small)).rows.length).toBeLessThan(5);
+    expect(small.cut).toBe(true);
+    failures = [new Error('first'), new Error('Divide by zero')];
+    await expect(read(new ReadBudget(1e6))).rejects.toThrow('Divide by zero');
   });
 });

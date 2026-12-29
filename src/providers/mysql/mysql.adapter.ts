@@ -1,3 +1,4 @@
+import type { ReadBudget } from '../../cores/read-budget.js';
 import { type ConnectionOptions, type DriverAdapter } from '@foxschema/sql';
 import { BoundedPoolCache, disposePoolEndOrClose, tlsPoolKey } from '../../cores/pool-cache.js';
 import { guardClientErrors, guardPoolErrors } from '../../cores/pool-error-guard.js';
@@ -297,12 +298,19 @@ class MysqlAdapter implements DriverAdapter {
    * that selects `id` from two tables keeps both columns instead of collapsing
    * them onto one key of a row object.
    */
-  async queryPositional(connection: any, sql: string, params: readonly unknown[], maxRows?: number) {
+  async queryPositional(
+    connection: any,
+    sql: string,
+    params: readonly unknown[],
+    maxRows?: number,
+    budget?: ReadBudget
+  ) {
     const config = { sql, values: params as unknown[], rowsAsArray: true };
-    if (maxRows !== undefined) {
+    if (maxRows !== undefined || budget) {
+      const options = { batchSize: maxRows ?? Infinity, maxRows, budget };
       let result: MysqlReadResult | undefined;
       let kept: unknown[][] = [];
-      const batches = readMysqlBatches<unknown[]>(connection, config, { batchSize: maxRows, maxRows }, (r) => (result = r));
+      const batches = readMysqlBatches<unknown[]>(connection, config, options, (r) => (result = r));
       for await (const batch of batches) kept = kept.concat(batch);
       this.observe(connection, sql, result?.header);
       return { columns: (result?.fields ?? []).map((f) => f.name), rows: kept };

@@ -5,6 +5,7 @@ import { getAdapter, ADAPTERS } from '../providers/adapter-registry.js';
 import { addonPackageFor } from '../plugins/addon-packages.js';
 import { dialectPlugin } from '../plugins/plugin-store.js';
 import { circuitKey, dbCircuitBreaker } from './circuit-breaker.js';
+import type { ReadBudget } from './read-budget.js';
 import { sliceBatches, type BatchReadOptions } from './row-batches.js';
 import { noopLogger, safeTarget, type AppLogger } from './logger.js';
 
@@ -51,20 +52,23 @@ interface AffectedRowsAdapter extends DriverAdapter {
 /**
  * An adapter that can keep a large result out of memory. `maxRows` keeps only
  * the first rows and never changes what the statement writes; an adapter that
- * does not know it returns every row.
+ * does not know it returns every row. `budget` limits the size the same way;
+ * every `queryPositional` applies it, and `query` on Redis and MongoDB.
  */
 interface PartialReadAdapter extends DriverAdapter {
   query<T = Record<string, unknown>>(
     connection: unknown,
     sql: string,
     params: readonly unknown[],
-    maxRows?: number
+    maxRows?: number,
+    budget?: ReadBudget
   ): Promise<T[]>;
   queryPositional?(
     connection: unknown,
     sql: string,
     params: readonly unknown[],
-    maxRows?: number
+    maxRows?: number,
+    budget?: ReadBudget
   ): Promise<PositionalRows>;
   readBatches?<T = Record<string, unknown>>(
     connection: unknown,
@@ -238,17 +242,19 @@ export class ConnectionFactory {
 
   /**
    * Query on an existing connection (used when loading a whole schema).
-   * With `maxRows`, SQLite and DuckDB return no more rows than that.
+   * With `maxRows`, SQLite and DuckDB return no more rows than that. Redis and
+   * MongoDB, which have no positional read, keep to `budget`.
    */
   static executeOnConnection<T = Record<string, unknown>>(
     provider: string,
     connection: any,
     sql: string,
     params: readonly unknown[] = [],
-    maxRows?: number
+    maxRows?: number,
+    budget?: ReadBudget
   ): Promise<T[]> {
     const adapter: PartialReadAdapter = getAdapter(provider);
-    return adapter.query<T>(connection, sql, params, maxRows);
+    return adapter.query<T>(connection, sql, params, maxRows, budget);
   }
 
   /**
@@ -274,17 +280,19 @@ export class ConnectionFactory {
    *
    * Null is a normal answer (Redis and MongoDB keep the name-keyed path), so
    * callers fall back rather than failing. With `maxRows`, every driver but
-   * SQL Server, Redshift and ClickHouse returns no more rows than that.
+   * SQL Server, Redshift and ClickHouse returns no more rows than that. Every
+   * driver keeps to `budget`; its `cut` says whether rows are missing.
    */
   static executePositional(
     provider: string,
     connection: any,
     sql: string,
     params: readonly unknown[] = [],
-    maxRows?: number
+    maxRows?: number,
+    budget?: ReadBudget
   ): Promise<PositionalRows> | null {
     const adapter: PartialReadAdapter = getAdapter(provider);
     if (typeof adapter.queryPositional !== 'function') return null;
-    return adapter.queryPositional(connection, sql, params, maxRows);
+    return adapter.queryPositional(connection, sql, params, maxRows, budget);
   }
 }

@@ -3,6 +3,7 @@
  * Copyright 2024-2026 Huy Phan <huyplb@gmail.com>
  * SPDX-License-Identifier: Apache-2.0
  */
+import { ReadBudget } from '../../cores/read-budget.js';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -157,6 +158,14 @@ describe('duckDbAdapter dedicated connections', () => {
     expect((await duckDbAdapter.queryPositional(db, sql, [], 3)).rows).toHaveLength(3);
     expect(await duckDbAdapter.queryPositional(db, 'CREATE TEMP TABLE none (id INT)', [])).toEqual({ columns: [], rows: [] });
     expect((await duckDbAdapter.queryPositional(db, 'SELECT 1 AS a WHERE false', [])).columns).toEqual(['a']);
+  });
+
+  it('stops at the first row that does not fit the size limit', async () => {
+    const db = await duckDbAdapter.acquire(dbFile, {}, true);
+    const budget = new ReadBudget(5000);
+    const read = await duckDbAdapter.queryPositional(db, "SELECT i, repeat('x', 1000) FROM range(5000) r(i)", [], undefined, budget);
+    expect(read.rows).toHaveLength(4);
+    expect(budget.cut).toBe(true);
   });
 
   it('keeps a transaction on the dedicated connection out of the shared one', async () => {

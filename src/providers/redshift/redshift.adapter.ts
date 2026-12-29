@@ -1,10 +1,11 @@
+import type { ReadBudget } from '../../cores/read-budget.js';
 import { type ConnectionOptions, type DriverAdapter } from '@foxschema/sql';
 import { assertSafeIdentifier } from '../../cores/sql-identifier.js';
 import { BoundedPoolCache, disposePoolEndOrClose, tlsPoolKey } from '../../cores/pool-cache.js';
 import { guardClientErrors, guardPoolErrors } from '../../cores/pool-error-guard.js';
 import { connectTimeoutMs } from '../../cores/timeouts.js';
 import { requireDriver } from '../../cores/driver-loader.js';
-import { pgRowCount, pgTransactionState, pgTypesKeepingZonelessText } from '../postgres/postgres.adapter.js';
+import { pgRowCount, pgTransactionState, readPgBatches, pgTypesKeepingZonelessText } from '../postgres/postgres.adapter.js';
 import { AffectedRowsLog } from '../../cores/affected-rows.js';
 
 class RedshiftAdapter implements DriverAdapter {
@@ -93,12 +94,23 @@ class RedshiftAdapter implements DriverAdapter {
    * with two `id` columns keeps both. The default object mode cannot: the row
    * object has one `id` key and the earlier column is lost.
    */
-  async queryPositional(connection: any, sql: string, params: readonly unknown[]) {
-    const result = await connection.query({
-      text: sql,
-      values: params as unknown[],
-      rowMode: 'array',
-    });
+  async queryPositional(
+    connection: any,
+    sql: string,
+    params: readonly unknown[],
+    maxRows?: number,
+    budget?: ReadBudget
+  ) {
+    const config = { text: sql, values: params as unknown[], rowMode: 'array' };
+    if (budget) {
+      let read: any;
+      let rows: unknown[][] = [];
+      const options = { batchSize: Infinity, maxRows, budget };
+      for await (const batch of readPgBatches<unknown[]>(connection, config, options, (r) => (read = r))) rows = batch;
+      this.affected.record(connection, pgRowCount(read));
+      return { columns: (read?.fields ?? []).map((f: { name: string }) => f.name), rows };
+    }
+    const result = await connection.query(config);
     this.affected.record(connection, pgRowCount(result));
     return {
       columns: (result.fields ?? []).map((f: { name: string }) => f.name),

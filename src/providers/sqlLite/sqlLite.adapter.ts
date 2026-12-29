@@ -1,3 +1,4 @@
+import type { ReadBudget } from '../../cores/read-budget.js';
 import { randomUUID } from 'node:crypto';
 import { assertSafeSqliteSql, type ConnectionOptions, type DriverAdapter } from '@foxschema/sql';
 import { requireDriver } from '../../cores/driver-loader.js';
@@ -99,7 +100,7 @@ class SqliteAdapter implements DriverAdapter {
   }
 
   /** Rows as arrays, so a join of two tables with an `id` each keeps both. */
-  async queryPositional(db: any, sql: string, params: readonly unknown[], maxRows?: number) {
+  async queryPositional(db: any, sql: string, params: readonly unknown[], maxRows?: number, budget?: ReadBudget) {
     assertSafeSqliteSql(sql);
     const stmt = db.prepare(sql);
     if (!stmt.reader) {
@@ -108,18 +109,19 @@ class SqliteAdapter implements DriverAdapter {
     }
     this.affected.record(db, undefined);
     const columns = stmt.columns().map((column: { name: string }) => column.name) as string[];
-    return { columns, rows: this.rows<unknown[]>(stmt.raw(), params, maxRows) };
+    return { columns, rows: this.rows<unknown[]>(stmt.raw(), params, maxRows, budget) };
   }
 
   /**
    * SQLite makes all of a statement's changes before it returns the first row,
-   * so stopping at `maxRows` still leaves a RETURNING statement complete.
+   * so stopping early still leaves a RETURNING statement complete.
    */
-  private rows<T extends object>(stmt: any, params: readonly unknown[], maxRows = Infinity): T[] {
+  private rows<T extends object>(stmt: any, params: readonly unknown[], maxRows = Infinity, budget?: ReadBudget): T[] {
     const rows: T[] = [];
     // Read integers as bigint, or the driver rounds one past 2^53.
     for (const row of stmt.safeIntegers(true).iterate(...params)) {
-      if (rows.push(coerceBigints(row as T)) >= maxRows) break;
+      const cells = coerceBigints(row as T);
+      if (budget?.take(cells) === false || rows.push(cells) >= maxRows) break;
     }
     return rows;
   }

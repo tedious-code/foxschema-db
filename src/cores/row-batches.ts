@@ -6,6 +6,8 @@
  * Reading a result a batch at a time, so a large one is never held whole.
  */
 
+import type { ReadBudget } from './read-budget.js';
+
 export interface BatchReadOptions {
   /** Rows per batch; the last one may be shorter. */
   batchSize: number;
@@ -15,6 +17,8 @@ export interface BatchReadOptions {
    * network drivers read the remaining rows and drop them.
    */
   maxRows?: number;
+  /** Drop the rows past this size. Only {@link batchesOfRowEvents} applies it. */
+  budget?: ReadBudget;
 }
 
 /** A result already in memory, in batches: for a driver that cannot do better. */
@@ -38,7 +42,7 @@ export interface RowEvents<T> {
  */
 export async function* batchesOfRowEvents<T>(
   events: RowEvents<T>,
-  { batchSize, maxRows = Infinity }: BatchReadOptions
+  { batchSize, maxRows = Infinity, budget }: BatchReadOptions
 ): AsyncGenerator<T[]> {
   const ready: T[][] = [];
   let batch: T[] = [];
@@ -61,7 +65,7 @@ export async function* batchesOfRowEvents<T>(
 
   events.start(
     (row) => {
-      if (dropping || kept >= maxRows) return;
+      if (dropping || kept >= maxRows || budget?.take(row) === false) return;
       kept += 1;
       batch.push(row);
       if (batch.length < batchSize) return;

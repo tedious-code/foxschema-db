@@ -1,3 +1,4 @@
+import type { ReadBudget } from '../../cores/read-budget.js';
 import { type ConnectionOptions, type DriverAdapter, parseSqlSubset, subsetValue } from '@foxschema/sql';
 import { BoundedPoolCache, credentialedCacheKey } from '../../cores/pool-cache.js';
 import { connectTimeoutMs } from '../../cores/timeouts.js';
@@ -140,7 +141,9 @@ class RedisAdapter implements DriverAdapter {
   async query<T = Record<string, unknown>>(
     connection: any,
     sql: string,
-    params: readonly unknown[]
+    params: readonly unknown[],
+    _maxRows?: number,
+    budget?: ReadBudget
   ): Promise<T[]> {
     const parsed = parseSqlSubset(sql);
     if (!parsed.ok) throw new Error(`Redis: ${parsed.error}`);
@@ -161,7 +164,7 @@ class RedisAdapter implements DriverAdapter {
       case 'select': {
         // An empty page (past the end of the reader's own LIMIT) reads nothing.
         if (intent.limit === 0) return [] as T[];
-        const project = (rows: Record<string, unknown>[]) => projectColumns(rows, intent.columns);
+        const project = (rows: Record<string, unknown>[]) => projectColumns(rows, intent.columns).filter((row) => budget?.take(row) !== false);
 
         const collection = await this.collectionType(client, intent.table);
         if (collection) {

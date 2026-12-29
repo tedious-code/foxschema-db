@@ -8,6 +8,7 @@
  * load, every other tab and every other feature — inside the user's
  * transaction. `pooled: false` (an editor session) must get a handle of its own.
  */
+import { ReadBudget } from '../../cores/read-budget.js';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createRequire } from 'node:module';
 import { rmSync } from 'node:fs';
@@ -62,5 +63,16 @@ describe('sqliteAdapter rows', () => {
     expect(await sqliteAdapter.query(db, 'SELECT 9007199254740993 AS id', [])).toEqual([{ id: '9007199254740993' }]);
     // A row left unread would keep the handle busy.
     expect(await sqliteAdapter.queryPositional(db, 'DELETE FROM t', [])).toEqual({ columns: [], rows: [] });
+  });
+});
+
+describe('sqliteAdapter with a size limit', () => {
+  it('stops at the first row that does not fit, and leaves the handle free', async () => {
+    const db = await sqliteAdapter.acquire(dbPath, {}, true);
+    const budget = new ReadBudget(5000);
+    const sql = "WITH RECURSIVE g(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM g) SELECT i, printf('%.*c', 1000, 'x') FROM g";
+    expect((await sqliteAdapter.queryPositional(db, sql, [], undefined, budget)).rows).toHaveLength(4);
+    expect(budget.cut).toBe(true);
+    expect(await sqliteAdapter.query(db, 'SELECT 1 AS a', [])).toEqual([{ a: 1 }]);
   });
 });

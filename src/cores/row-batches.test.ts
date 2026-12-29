@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 import { describe, expect, it } from 'vitest';
+import { ReadBudget } from './read-budget.js';
 import { batchesOfRowEvents, sliceBatches, type RowEvents } from './row-batches.js';
 
 /** A driver that delivers `rows` in chunks, and stops between chunks while paused, as a socket does. */
@@ -71,6 +72,15 @@ describe('batchesOfRowEvents', () => {
     const { events, state } = driver(100, 5);
     for await (const _ of batchesOfRowEvents(events, { batchSize: 10 })) break;
     expect(state).toMatchObject({ ended: true, sent: 100, paused: false });
+  });
+
+  it('keeps rows up to the budget and still runs the statement to its end', async () => {
+    const { events, state } = driver(100, 5);
+    const budget = new ReadBudget(10 * 8);
+    const batches = await collect(batchesOfRowEvents(events, { batchSize: Infinity, budget }));
+    expect(batches.map((b) => b.length)).toEqual([10]);
+    expect(budget.cut).toBe(true);
+    expect(state).toMatchObject({ ended: true, sent: 100 });
   });
 
   it('keeps only maxRows rows and still runs the statement to its end', async () => {

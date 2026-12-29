@@ -17,6 +17,7 @@
  * path, so a statement that returns rows today cannot start silently returning
  * none.
  */
+import { ReadBudget } from '../../cores/read-budget.js';
 import { describe, expect, it, vi } from 'vitest';
 import { clickHouseAdapter } from './clickhouse.adapter.js';
 
@@ -116,6 +117,20 @@ describe('rows as arrays', () => {
     expect(query.mock.calls[0]![0].format).toBe('JSONCompactEachRowWithNames');
     expect((await read('SELECT id FROM t', [['id']])).result).toEqual({ columns: ['id'], rows: [] });
     expect((await read('CREATE TABLE t (id Int8) ENGINE = Memory', [])).result).toEqual({ columns: [], rows: [] });
+  });
+
+  it('stops reading the stream at the size limit', async () => {
+    let sent = 0;
+    async function* stream() {
+      yield [{ json: () => ['v'] }];
+      for (; sent < 1000; sent += 1) yield [{ json: () => ['x'.repeat(100)] }];
+    }
+    const budget = new ReadBudget(116 * 5);
+    const client = { query: async () => ({ stream }), command: async () => undefined };
+    const read = await clickHouseAdapter.queryPositional(client, 'SELECT v FROM t', [], undefined, budget);
+    expect(read).toMatchObject({ columns: ['v'], rows: { length: 5 } });
+    expect(budget.cut).toBe(true);
+    expect(sent).toBeLessThan(10);
   });
 });
 

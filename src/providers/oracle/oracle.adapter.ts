@@ -1,3 +1,4 @@
+import type { ReadBudget } from '../../cores/read-budget.js';
 import { type ConnectionOptions, type DriverAdapter } from '@foxschema/sql';
 import {
   BoundedPoolCache,
@@ -60,6 +61,28 @@ function wallClockText(value: Date | null, withFraction: boolean): string | null
   ];
   const text = `${pad(year!, 4)}-${pad(month!)}-${pad(day!)} ${pad(hour!)}:${pad(minute!)}:${pad(second!)}`;
   return withFraction && ms! > 0 ? `${text}.${pad(ms!, 3)}` : text;
+}
+
+/** Rows per round trip when the size of a result is limited. */
+const CURSOR_ROWS = 100;
+
+/** The rows of an open cursor, up to `maxRows` and `budget`. Closes it. */
+async function readCursor(cursor: any, maxRows = Infinity, budget: ReadBudget): Promise<unknown[][]> {
+  const rows: unknown[][] = [];
+  try {
+    while (rows.length < maxRows) {
+      const count = Math.min(CURSOR_ROWS, maxRows - rows.length);
+      const batch: unknown[][] = await cursor.getRows(count);
+      for (const row of batch) {
+        if (!budget.take(row)) return rows;
+        rows.push(row);
+      }
+      if (batch.length < count) break;
+    }
+    return rows;
+  } finally {
+    await cursor.close();
+  }
 }
 
 /**
@@ -173,11 +196,19 @@ class OracleAdapter implements DriverAdapter {
   }
 
   /** Rows as arrays, so a join of two tables with an `id` each keeps both. */
-  async queryPositional(handle: OracleHandle, sql: string, params: readonly unknown[], maxRows?: number) {
-    const result = await this.execute(handle, sql, params, this.load().OUT_FORMAT_ARRAY, maxRows);
+  async queryPositional(
+    handle: OracleHandle,
+    sql: string,
+    params: readonly unknown[],
+    maxRows?: number,
+    budget?: ReadBudget
+  ) {
+    const result = await this.execute(handle, sql, params, this.load().OUT_FORMAT_ARRAY, maxRows, budget !== undefined);
     return {
       columns: ((result.metaData ?? []) as { name: string }[]).map((column) => column.name),
-      rows: (result.rows ?? []) as unknown[][],
+      rows: result.resultSet && budget
+        ? await readCursor(result.resultSet, maxRows, budget)
+        : ((result.rows ?? []) as unknown[][]),
     };
   }
 
@@ -187,7 +218,9 @@ class OracleAdapter implements DriverAdapter {
     sql: string,
     params: readonly unknown[],
     outFormat: unknown,
-    maxRows = 0
+    maxRows = 0,
+    /** A query answers with an open cursor (`resultSet`) instead of its rows. */
+    resultSet = false
   ): Promise<any> {
     // node-oracledb defaults autoCommit to false, and release() closes the
     // connection, which rolls back. Without this every write made outside an
@@ -198,6 +231,7 @@ class OracleAdapter implements DriverAdapter {
     const result = await handle.conn.execute(sql, params as any[], {
       outFormat,
       maxRows,
+      resultSet,
       autoCommit: !handle.inTransaction,
       fetchTypeHandler: this.fetchTypeHandler(oracledb),
     });

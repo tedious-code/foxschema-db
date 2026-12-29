@@ -1,3 +1,4 @@
+import type { ReadBudget } from '../../cores/read-budget.js';
 import { type ConnectionOptions, type DriverAdapter } from '@foxschema/sql';
 import { BoundedPoolCache, credentialedCacheKey } from '../../cores/pool-cache.js';
 import { queryTimeoutMs } from '../../cores/timeouts.js';
@@ -94,8 +95,30 @@ class ClickHouseAdapter implements DriverAdapter {
   }
 
   /** Rows as arrays, so a join of two tables with an `id` each keeps both. The first one is the names. */
-  async queryPositional(client: any, sql: string, params: readonly unknown[]) {
+  async queryPositional(
+    client: any,
+    sql: string,
+    params: readonly unknown[],
+    maxRows = Infinity,
+    budget?: ReadBudget
+  ) {
     const result = await this.run(client, sql, params, 'JSONCompactEachRowWithNames');
+    if (result && budget) {
+      let names: string[] | undefined;
+      const kept: unknown[][] = [];
+      read: for await (const chunk of result.stream()) {
+        for (const line of chunk) {
+          const row = line.json();
+          if (!names) {
+            names = row;
+            continue;
+          }
+          if (kept.length >= maxRows || !budget.take(row)) break read;
+          kept.push(row);
+        }
+      }
+      return { columns: names ?? [], rows: kept };
+    }
     const [columns = [], ...rows]: unknown[][] = result ? await result.json() : [];
     return { columns: columns as string[], rows };
   }

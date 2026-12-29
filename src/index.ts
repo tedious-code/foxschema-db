@@ -43,6 +43,7 @@ export {
   credentialedCacheKey,
 } from './cores/pool-cache.js';
 
+export { ReadBudget } from './cores/read-budget.js';
 export { sliceBatches, type BatchReadOptions } from './cores/row-batches.js';
 
 // Provider/adapter registries

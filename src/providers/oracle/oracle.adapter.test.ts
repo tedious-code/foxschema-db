@@ -3,6 +3,7 @@
  * Copyright 2024-2026 Huy Phan <huyplb@gmail.com>
  * SPDX-License-Identifier: Apache-2.0
  */
+import { ReadBudget } from '../../cores/read-budget.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { keepStoredFields, oracleAdapter } from './oracle.adapter.js';
 
@@ -231,5 +232,30 @@ describe('oracle adapter · rows', () => {
     expect(handler.type).toBe('string');
     expect(handler.converter('9007199254740993')).toBe('9007199254740993');
     expect(handler.converter('42')).toBe(42);
+  });
+
+  it('with a size limit, reads from a cursor, stops at the limit and closes it', async () => {
+    (oracleAdapter as any).driver = { OUT_FORMAT_ARRAY: 4001 };
+    const open = (getRows: (count: number) => Promise<unknown[][]>) => {
+      const resultSet = { getRows: vi.fn(getRows), close: vi.fn(async () => undefined) };
+      const execute = vi.fn(async (_sql: string, _params: unknown[], _options: any) => ({ metaData: [{ name: 'V' }], resultSet }));
+      const read = (maxRows: number | undefined, budget: ReadBudget) =>
+        oracleAdapter.queryPositional({ _type: 'tx', conn: { execute } } as any, 'SELECT v FROM t', [], maxRows, budget);
+      return { resultSet, execute, read };
+    };
+    const rows = (n: number) => Array.from({ length: n }, () => ['x'.repeat(100)]);
+
+    const endless = open(async (count) => rows(count));
+    const budget = new ReadBudget(116 * 150);
+    expect((await endless.read(undefined, budget)).rows).toHaveLength(150);
+    expect(budget.cut).toBe(true);
+    expect(endless.execute.mock.calls[0]![2]).toMatchObject({ resultSet: true });
+    expect(endless.resultSet.getRows).toHaveBeenCalledTimes(2);
+    expect(endless.resultSet.close).toHaveBeenCalledTimes(1);
+
+    expect((await open(async (count) => rows(count)).read(120, new ReadBudget(1e9))).rows).toHaveLength(120);
+    const failing = open(async () => { throw new Error('ORA-01476'); });
+    await expect(failing.read(undefined, new ReadBudget(1e9))).rejects.toThrow('ORA-01476');
+    expect(failing.resultSet.close).toHaveBeenCalledTimes(1);
   });
 });
