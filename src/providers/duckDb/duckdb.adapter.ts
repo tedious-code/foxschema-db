@@ -1,3 +1,4 @@
+import type { ReadBudget } from '../../cores/read-budget.js';
 import { mkdirSync } from 'node:fs';
 import { resolve, sep } from 'node:path';
 import { type ConnectionOptions, type DriverAdapter } from '@foxschema/sql';
@@ -170,14 +171,25 @@ class DuckDbAdapter implements DriverAdapter {
   }
 
   /** Rows as arrays, so a join of two tables with an `id` each keeps both. */
-  async queryPositional(handle: DuckHandle, sql: string, params: readonly unknown[], maxRows = Infinity) {
+  async queryPositional(
+    handle: DuckHandle,
+    sql: string,
+    params: readonly unknown[],
+    maxRows = Infinity,
+    budget?: ReadBudget
+  ) {
     if (EXPORT_DATABASE.test(sql)) ensureBackupDir(handle.backupDir);
     // Run, not streamed: the statement is complete whatever is read of it.
     const result = await handle.conn.run(sql, params.length ? params : undefined);
     const rows: unknown[][] = [];
-    for await (const chunk of result.yieldRows()) {
-      for (const row of chunk as unknown[][]) if (rows.length < maxRows) rows.push(coerceBigints(row));
-      if (rows.length >= maxRows) break;
+    read: for await (const chunk of result) {
+      // A row at a time: a chunk is 2,048 rows, too many to convert at once if they are large.
+      for (let i = 0; i < chunk.rowCount; i += 1) {
+        if (rows.length >= maxRows) break read;
+        const row = coerceBigints(chunk.getRowValues(i) as unknown[]);
+        if (budget?.take(row) === false) break read;
+        rows.push(row);
+      }
     }
     // DDL names a column too ("Success") but has no rows to put under it.
     const isQuery = result.returnType === QUERY_RESULT;

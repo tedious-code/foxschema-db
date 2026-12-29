@@ -1,3 +1,4 @@
+import type { ReadBudget } from '../../cores/read-budget.js';
 import { type ConnectionOptions, type DriverAdapter } from '@foxschema/sql';
 import { BoundedPoolCache, disposePoolEndOrClose } from '../../cores/pool-cache.js';
 import { guardPoolErrors } from '../../cores/pool-error-guard.js';
@@ -302,7 +303,13 @@ export class MssqlAdapter implements DriverAdapter {
    * selecting `id` from two tables keeps both rather than collapsing them onto
    * one key of a row object.
    */
-  async queryPositional(handle: MssqlHandle, sql: string, params: readonly unknown[]) {
+  async queryPositional(
+    handle: MssqlHandle,
+    sql: string,
+    params: readonly unknown[],
+    maxRows = Infinity,
+    budget?: ReadBudget
+  ) {
     this.assertSameSession(handle);
     const mssql = this.load();
     const req = handle._type === 'tx'
@@ -311,6 +318,29 @@ export class MssqlAdapter implements DriverAdapter {
     req.arrayRowMode = true;
     const batch = this.runsAsBatch(handle, params);
     if (!batch) params.forEach((value, i) => req.input(`p${i}`, value));
+
+    if (budget) {
+      // Events instead of a list, so the rows past the budget are never held.
+      // The promise still settles when the statement ends, but without its error.
+      req.stream = true;
+      let sets = 0;
+      let columns: MssqlColumnMeta[] = [];
+      const rows: unknown[][] = [];
+      const errors: unknown[] = [];
+      req.on('recordset', (meta: unknown) => {
+        if (++sets === 1) columns = mssqlColumns(meta);
+      });
+      req.on('row', (row: unknown[]) => {
+        if (sets === 1 && rows.length < maxRows && budget.take(row)) rows.push(row);
+      });
+      req.on('error', (error: unknown) => errors.push(error));
+      const ended = batch ? await req.batch(sql) : await req.query(sql);
+      // The last one, as the promise rejects with when it is not streaming.
+      if (errors.length > 0) throw errors.at(-1);
+      this.affected.record(handle, mssqlRowsAffected(ended, sql));
+      zonelessTemporalsAsText(rows, columns, true);
+      return { columns: columns.map((c) => c.name), rows };
+    }
 
     const result = batch ? await req.batch(sql) : await req.query(sql);
     this.affected.record(handle, mssqlRowsAffected(result, sql));

@@ -1,3 +1,4 @@
+import type { ReadBudget } from '../../cores/read-budget.js';
 import { type ConnectionOptions, type DriverAdapter } from '@foxschema/sql';
 import { assertSafeIdentifier } from '../../cores/sql-identifier.js';
 import { BoundedPoolCache, disposePoolEndOrClose } from '../../cores/pool-cache.js';
@@ -182,12 +183,19 @@ class PostgresAdapter implements DriverAdapter {
    * with two `id` columns keeps both. The default object mode cannot: the row
    * object has one `id` key and the earlier column is lost.
    */
-  async queryPositional(connection: any, sql: string, params: readonly unknown[], maxRows?: number) {
+  async queryPositional(
+    connection: any,
+    sql: string,
+    params: readonly unknown[],
+    maxRows?: number,
+    budget?: ReadBudget
+  ) {
     const config = { text: sql, values: params as unknown[], rowMode: 'array' };
-    if (maxRows !== undefined) {
+    if (maxRows !== undefined || budget) {
+      const options = { batchSize: maxRows ?? Infinity, maxRows, budget };
       let result: any;
       let rows: unknown[][] = [];
-      const batches = readPgBatches<unknown[]>(connection, config, { batchSize: maxRows, maxRows }, (r) => (result = r));
+      const batches = readPgBatches<unknown[]>(connection, config, options, (r) => (result = r));
       for await (const batch of batches) rows = rows.concat(batch);
       this.affected.record(connection, pgRowCount(result));
       return { columns: (result?.fields ?? []).map((f: { name: string }) => f.name), rows };

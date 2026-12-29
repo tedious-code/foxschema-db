@@ -1,3 +1,4 @@
+import type { ReadBudget } from '../../cores/read-budget.js';
 import { type ConnectionOptions, type DriverAdapter, parseSqlSubset, subsetValue } from '@foxschema/sql';
 import { BoundedPoolCache, credentialedCacheKey } from '../../cores/pool-cache.js';
 import { connectTimeoutMs } from '../../cores/timeouts.js';
@@ -217,7 +218,9 @@ class MongoDbAdapter implements DriverAdapter {
   async query<T = Record<string, unknown>>(
     connection: any,
     sql: string,
-    params: readonly unknown[]
+    params: readonly unknown[],
+    _maxRows?: number,
+    budget?: ReadBudget
   ): Promise<T[]> {
     const parsed = parseSqlSubset(sql);
     if (!parsed.ok) {
@@ -278,7 +281,15 @@ class MongoDbAdapter implements DriverAdapter {
         let cursor = collection.find(filter(intent.where, false), { projection });
         if (intent.offset) cursor = cursor.skip(intent.offset);
         if (intent.limit !== undefined) cursor = cursor.limit(intent.limit);
-        const docs = await cursor.toArray();
+        let docs: Record<string, unknown>[] = [];
+        if (budget) {
+          for await (const doc of cursor) {
+            if (!budget.take(doc)) break;
+            docs.push(doc);
+          }
+        } else {
+          docs = await cursor.toArray();
+        }
         // _id is a BSON ObjectId — the grid and the diff both want text.
         const withTextId = (d: Record<string, unknown>) => ({
           ...d,
