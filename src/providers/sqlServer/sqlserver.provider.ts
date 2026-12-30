@@ -53,7 +53,7 @@ interface SsFkRaw {
 }
 interface SsUcRaw { table_name: string; constraint_name: string; column_name: string; col_seq: number; }
 interface SsIndexRaw { table_name: string; index_name: string; is_primary_key: boolean; is_unique: boolean; is_unique_constraint: boolean; column_name: string; col_seq: number; }
-interface SsViewRaw { view_name: string; definition: string; }
+interface SsViewRaw { view_name: string; definition: string | null; }
 interface SsTriggerRaw { trigger_name: string; table_name: string; timing: string; event: string; definition: string; }
 interface SsRoutineRaw { name: string; obj_type: string; definition: string; param_id: number | null; param_name: string | null; param_type: string | null; param_max_length: number; param_precision: number; param_scale: number; is_output: boolean; }
 interface SsSequenceRaw { seq_name: string; data_type: string; start_value: string; increment: string; min_value: string; max_value: string; cycle: boolean; cache_size: string | null; }
@@ -422,7 +422,8 @@ export class SqlServerProvider implements SchemaProvider {
       // Named constant so the eslint-disable directive sits on the same line as the pattern.
       // eslint-disable-next-line security/detect-unsafe-regex -- false positive: anchored at ^; leading part is bounded comment/whitespace runs, each identifier alternative is a bounded negated class or \w+
       const VIEW_CREATE_RE = /^(?:\s*--[^\n]*\n)*\s*CREATE\s+(?:OR\s+REPLACE\s+)?VIEW\s+(?:(?:\[[^\]]*\]|"[^"]*"|\w+)\s*\.\s*)?(?:\[[^\]]*\]|"[^"]*"|\w+)\s+(?:WITH\s+\w+(?:\s*,\s*\w+)*\s+)?AS\s+/i;
-      const body = vw.definition.replace(VIEW_CREATE_RE, '').trim();
+      // NULL when encrypted or without VIEW DEFINITION; Compare names a view with no text.
+      const body = (vw.definition ?? '').replace(VIEW_CREATE_RE, '').trim();
       (views[vw.view_name] ??= []).push({ name: vw.view_name, schema: s, definition: body, columns: viewColumns, indexes: [] });
     }
 
